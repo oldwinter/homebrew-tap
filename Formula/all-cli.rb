@@ -5,20 +5,20 @@
 class AllCli < Formula
   desc "Inspect and manage common CLI tool contexts"
   homepage "https://github.com/oldwinter/all-cli"
-  version "0.0.0-95.1.4047306"
+  version "0.1.0"
 
   on_macos do
     if Hardware::CPU.intel?
-      url "https://github.com/oldwinter/all-cli/releases/download/v0.0.0-95.1.4047306/all-cli_0.0.0-95.1.4047306_darwin_amd64.tar.gz"
-      sha256 "44ab2660f3175b58e45ceb125be4df5546d4d2048520cf7e94a619a20fc578ed"
+      url "https://github.com/oldwinter/all-cli/releases/download/v0.1.0/all-cli_0.1.0_darwin_amd64.tar.gz"
+      sha256 "da1a9815cbb6b60054e9259ef717f0dcf2a4848413b80a427bf482902863611e"
 
       define_method(:install) do
         bin.install "all-cli"
       end
     end
     if Hardware::CPU.arm?
-      url "https://github.com/oldwinter/all-cli/releases/download/v0.0.0-95.1.4047306/all-cli_0.0.0-95.1.4047306_darwin_arm64.tar.gz"
-      sha256 "944deda6eff56bcac7ba281da57d3a0a372ee3b789521e36784fddd90145673a"
+      url "https://github.com/oldwinter/all-cli/releases/download/v0.1.0/all-cli_0.1.0_darwin_arm64.tar.gz"
+      sha256 "1c033ebe18e77ef825a9769d7850aa18305a11ee674cc27ff9421b941200f5cc"
 
       define_method(:install) do
         bin.install "all-cli"
@@ -28,15 +28,15 @@ class AllCli < Formula
 
   on_linux do
     if Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
-      url "https://github.com/oldwinter/all-cli/releases/download/v0.0.0-95.1.4047306/all-cli_0.0.0-95.1.4047306_linux_amd64.tar.gz"
-      sha256 "31ff5f429376c2b3f39f700ac7481f97baf107f329df2825e79430390dbb8ba7"
+      url "https://github.com/oldwinter/all-cli/releases/download/v0.1.0/all-cli_0.1.0_linux_amd64.tar.gz"
+      sha256 "f8334cb3214acccecd3a5d70d9748ec21987f4a4bf06d33bdb217f7b2b204ab2"
       define_method(:install) do
         bin.install "all-cli"
       end
     end
     if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
-      url "https://github.com/oldwinter/all-cli/releases/download/v0.0.0-95.1.4047306/all-cli_0.0.0-95.1.4047306_linux_arm64.tar.gz"
-      sha256 "7ebf3bd6266f8ec424c1d266f5696dce496d3f641a8ad1d43d7338433f2671a1"
+      url "https://github.com/oldwinter/all-cli/releases/download/v0.1.0/all-cli_0.1.0_linux_arm64.tar.gz"
+      sha256 "ebb00e020fc49304bf56e152c3395e033ab89e16ca413ddca42abbe32b82995a"
       define_method(:install) do
         bin.install "all-cli"
       end
