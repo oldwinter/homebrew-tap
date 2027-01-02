@@ -2,12 +2,13 @@
 # frozen_string_literal: true
 
 # Offline supply-chain security, Homebrew DSL, secret, and workflow guardrail validator.
+# Compatible with Ruby 2.6 (macOS system Ruby), 3.x, and 4.x stdlib.
 
 require "optparse"
 require "pathname"
-require "ripper"
 require "set"
 require "yaml"
+require File.expand_path("lib/tap-ast", Pathname(__FILE__).realpath.dirname)
 
 SHA256_RE = /\A[0-9a-f]{64}\z/.freeze
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -115,217 +116,54 @@ class TapSecurityValidator
     name.split("-").map { |part| part[0].upcase + part[1..] }.join
   end
 
-  # ---- AST helpers (Ruby stdlib Ripper::SexpBuilder, compatible with Ruby 3.x & 4.x) ----
+  include TapAST
+
+  # ---- AST helpers (delegated to scripts/lib/tap-ast.rb) ----
 
   def parse_ruby_ast(path)
     source = File.read(path, encoding: "UTF-8")
-    sexp = Ripper.sexp(source)
+    sexp = TapAST.parse(source)
     if sexp.nil?
       add_error(rel(path), "Ruby syntax error")
-      return [nil, source]
+      return nil
     end
-    [sexp, source]
+    sexp
   rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError => e
     add_error(rel(path), "invalid UTF-8 encoding: #{e.message}")
-    [nil, nil]
-  end
-
-  def extract_string(node, vars = {})
-    return nil unless node.is_a?(Array)
-
-    case node[0]
-    when :string_literal
-      extract_string(node[1], vars)
-    when :string_content
-      parts = node[1..].map { |child| extract_string_part(child, vars) }
-      return nil if parts.any?(&:nil?)
-
-      parts.join
-    when :@tstring_content
-      node[1]
-    else
-      nil
-    end
-  end
-
-  def extract_string_part(node, vars)
-    return nil unless node.is_a?(Array)
-
-    case node[0]
-    when :@tstring_content
-      node[1]
-    when :string_embexpr
-      stmts = node[1]
-      if stmts.is_a?(Array) && stmts.length == 1
-        expr = stmts[0]
-        if expr.is_a?(Array) && expr[0] == :vcall && expr[1].is_a?(Array) && expr[1][0] == :@ident
-          var_name = expr[1][1]
-          return vars[var_name] if vars.key?(var_name)
-        end
-      end
-      "\#{...}"
-    else
-      nil
-    end
-  end
-
-  def extract_symbol(node)
-    return nil unless node.is_a?(Array)
-
-    case node[0]
-    when :symbol_literal
-      extract_symbol(node[1])
-    when :symbol
-      tok = node[1]
-      tok.is_a?(Array) ? tok[1] : nil
-    when :@label
-      node[1].chomp(":")
-    else
-      nil
-    end
-  end
-
-  def extract_arg_list(args_node)
-    return [] unless args_node.is_a?(Array)
-
-    case args_node[0]
-    when :args_add_block
-      args = args_node[1]
-      args.is_a?(Array) ? args : []
-    when :arg_paren
-      extract_arg_list(args_node[1])
-    else
-      []
-    end
-  end
-
-  def extract_hash_pairs(node)
-    return [] unless node.is_a?(Array)
-
-    case node[0]
-    when :bare_assoc_hash
-      pairs_from_assoc_list(node[1])
-    when :hash
-      assoc = node[1]
-      assoc.is_a?(Array) && assoc[0] == :assoclist_from_args ? pairs_from_assoc_list(assoc[1]) : []
-    else
-      []
-    end
-  end
-
-  def pairs_from_assoc_list(list)
-    return [] unless list.is_a?(Array)
-
-    list.filter_map do |item|
-      next unless item.is_a?(Array) && item[0] == :assoc_new
-
-      key = extract_symbol(item[1]) || extract_string(item[1])
-      [key, item[2]]
-    end
-  end
-
-  def extract_array_strings(node, vars = {})
-    return [] unless node.is_a?(Array)
-
-    if node[0] == :array
-      items = node[1]
-      return [] unless items.is_a?(Array)
-
-      items.filter_map { |el| extract_string(el, vars) }
-    else
-      str = extract_string(node, vars)
-      str ? [str] : []
-    end
-  end
-
-  def node_line(node)
-    return nil unless node.is_a?(Array)
-
-    if node[0].is_a?(Symbol) && node[0].to_s.start_with?("@") && node[2].is_a?(Array)
-      return node[2][0]
-    end
-    node.each do |child|
-      line = node_line(child)
-      return line if line
-    end
     nil
   end
 
-  def call_name_and_args(node)
-    return nil unless node.is_a?(Array)
-
-    case node[0]
-    when :command
-      ident = node[1]
-      return nil unless ident.is_a?(Array) && ident[0] == :@ident
-
-      [ident[1], extract_arg_list(node[2]), node_line(ident)]
-    when :fcall
-      ident = node[1]
-      return nil unless ident.is_a?(Array) && ident[0] == :@ident
-
-      [ident[1], [], node_line(ident)]
-    when :method_add_arg
-      inner = node[1]
-      if inner.is_a?(Array) && inner[0] == :fcall && inner[1].is_a?(Array)
-        [inner[1][1], extract_arg_list(node[2]), node_line(inner[1])]
-      elsif inner.is_a?(Array) && inner[0] == :call && inner[3].is_a?(Array) && inner[3][0] == :@ident
-        receiver = receiver_name(inner[1])
-        full = receiver ? "#{receiver}.#{inner[3][1]}" : inner[3][1]
-        [full, extract_arg_list(node[2]), node_line(inner[3])]
-      end
-    when :command_call
-      receiver = receiver_name(node[1])
-      method_tok = node[3]
-      return nil unless method_tok.is_a?(Array) && method_tok[0] == :@ident
-
-      full = receiver ? "#{receiver}.#{method_tok[1]}" : method_tok[1]
-      [full, extract_arg_list(node[4]), node_line(method_tok)]
-    when :vcall
-      ident = node[1]
-      return nil unless ident.is_a?(Array) && ident[0] == :@ident
-
-      [ident[1], [], node_line(ident)]
-    end
-  end
-
-  def receiver_name(node)
-    return nil unless node.is_a?(Array)
-
-    case node[0]
-    when :var_ref
-      node[1].is_a?(Array) ? node[1][1] : nil
-    when :const_path_ref
-      left = receiver_name(node[1])
-      right = node[2].is_a?(Array) ? node[2][1] : nil
-      [left, right].compact.join("::")
-    when :top_const_ref
-      node[1].is_a?(Array) ? "::#{node[1][1]}" : nil
-    else
-      nil
-    end
-  end
-
   def cpu_condition_from_expr(expr)
-    text = collect_identifiers(expr)
-    if text.include?("Hardware::CPU.intel?") || (text.include?("CPU") && text.include?("intel?"))
+    tokens = collect_identifiers(expr)
+    return nil unless tokens.include?("CPU")
+
+    if tokens.include?("intel?")
       :intel
-    elsif text.include?("Hardware::CPU.arm?") || (text.include?("CPU") && text.include?("arm?"))
+    elsif tokens.include?("arm?")
       :arm
-    else
-      nil
     end
   end
 
-  def collect_identifiers(node, out = [])
-    return out unless node.is_a?(Array)
+  def has_nested_sudo_true?(node)
+    return false unless node.is_a?(Array)
 
-    if node[0] == :@ident || node[0] == :@const
-      out << node[1]
-    else
-      node.each { |child| collect_identifiers(child, out) if child.is_a?(Array) }
+    if node[0] == :assoc_new
+      key = extract_symbol(node[1]) || extract_string(node[1])
+      val = node[2]
+      if key == "sudo" && val.is_a?(Array) && val[0] == :var_ref && val[1].is_a?(Array) && val[1][1] == "true"
+        return true
+      end
     end
-    out
+    node.any? { |child| child.is_a?(Array) && has_nested_sudo_true?(child) }
+  end
+
+  # ---- Shared Formula & Cask policy helpers ----
+
+  def check_dangerous_call(cname, line, rel_path, disallowed_calls)
+    base_name = cname.split(".").last
+    if disallowed_calls.include?(base_name) || cname.start_with?("Open3.") || cname == "IO.popen"
+      add_error(rel_path, "disallowed execution call `#{cname}` on line #{line}")
+    end
   end
 
   def check_url_policy(rel_path, kind, url, line)
@@ -360,6 +198,34 @@ class TapSecurityValidator
     true
   end
 
+  def record_sha256_node(rel_path, value_node, line, state)
+    if extract_symbol(value_node) == "no_check"
+      add_error(rel_path, "`sha256 :no_check` is disallowed on line #{line}")
+      state[:sha256s] << { value: nil, line: line }
+    else
+      val = extract_string(value_node)
+      ok = check_sha256_value(rel_path, val, line)
+      state[:sha256s] << { value: (ok ? val : nil), line: line }
+    end
+  end
+
+  def check_duplicate_sha256s(rel_path, sha256s, message)
+    valid_shas = sha256s.map { |entry| entry[:value] }.compact
+    if valid_shas.length > 1 && valid_shas.uniq.length != valid_shas.length
+      add_error(rel_path, message)
+    end
+  end
+
+  def check_version_latest(rel_path, arg_node, line)
+    sym = extract_symbol(arg_node)
+    ver = extract_string(arg_node)
+    if sym == "latest" || ver == "latest"
+      add_error(rel_path, "floating `version :latest` is disallowed on line #{line}")
+      return [true, nil]
+    end
+    [false, ver]
+  end
+
   # ---- Formula validation ----
 
   def validate_formulas
@@ -370,7 +236,7 @@ class TapSecurityValidator
     Dir.glob(formula_dir.join("*.rb").to_s).sort.each do |file|
       rel_path = rel(file)
       name = File.basename(file, ".rb")
-      ast, = parse_ruby_ast(file)
+      ast = parse_ruby_ast(file)
       next if ast.nil?
 
       state = {
@@ -380,14 +246,13 @@ class TapSecurityValidator
         version: nil,
         license_line: nil,
         head_line: nil,
-        heads: [],
         urls: [],
         sha256s: [],
         has_install: false,
         has_test: false,
       }
 
-      walk_formula(ast, rel_path, state, os: nil, arch: nil, in_test: false)
+      walk_formula(ast, rel_path, state, os: nil, arch: nil, in_livecheck: false)
 
       expected_cls = expected_formula_class(name)
       if expected_cls.nil?
@@ -401,7 +266,7 @@ class TapSecurityValidator
       add_error(rel_path, "missing `install` method") unless state[:has_install]
       add_error(rel_path, "missing `test do` block") unless state[:has_test]
 
-      if state[:urls].empty? && state[:heads].empty?
+      if state[:urls].empty? && state[:head_line].nil?
         add_error(rel_path, "formula must declare at least one `url` or `head`")
       end
 
@@ -412,10 +277,7 @@ class TapSecurityValidator
         )
       end
 
-      valid_shas = state[:sha256s].map { |entry| entry[:value] }.compact
-      if valid_shas.length > 1 && valid_shas.uniq.length != valid_shas.length
-        add_error(rel_path, "duplicate sha256 values detected across platform/architecture blocks")
-      end
+      check_duplicate_sha256s(rel_path, state[:sha256s], "duplicate sha256 values detected across platform/architecture blocks")
 
       if state[:license_line] && state[:head_line] && state[:license_line] > state[:head_line]
         add_error(rel_path, "`license` (line #{state[:license_line]}) must precede `head` (line #{state[:head_line]})")
@@ -446,22 +308,20 @@ class TapSecurityValidator
     records
   end
 
-  def walk_formula(node, rel_path, state, os:, arch:, in_test:)
+  def walk_formula(node, rel_path, state, os:, arch:, in_livecheck:)
     return unless node.is_a?(Array)
 
     case node[0]
     when :class
       cls_name = extract_const_name(node[1])
       super_name = extract_const_name(node[2])
-      if super_name == "Formula" || super_name == "::Formula"
-        state[:classes] << cls_name
-      end
-      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_test: in_test)
+      state[:classes] << cls_name if super_name == "Formula" || super_name == "::Formula"
+      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck)
       return
     when :def
       method_tok = node[1]
       state[:has_install] = true if method_tok.is_a?(Array) && method_tok[1] == "install"
-      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_test: in_test)
+      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck)
       return
     when :xstring_literal
       add_error(rel_path, "disallowed shell backtick/%x execution on line #{node_line(node)}")
@@ -472,60 +332,74 @@ class TapSecurityValidator
       info = call_name_and_args(call)
       if info
         cname, args, line = info
+        recv = call_receiver_node(call)
+        walk_formula(recv, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck) if recv
+        args.each { |arg| walk_formula(arg, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck) }
         case cname
         when "on_macos"
-          walk_formula(block, rel_path, state, os: :macos, arch: arch, in_test: in_test)
+          walk_formula(block, rel_path, state, os: :macos, arch: arch, in_livecheck: in_livecheck)
           return
         when "on_linux"
-          walk_formula(block, rel_path, state, os: :linux, arch: arch, in_test: in_test)
+          walk_formula(block, rel_path, state, os: :linux, arch: arch, in_livecheck: in_livecheck)
           return
         when "on_arm"
-          walk_formula(block, rel_path, state, os: os, arch: :arm, in_test: in_test)
+          walk_formula(block, rel_path, state, os: os, arch: :arm, in_livecheck: in_livecheck)
           return
         when "on_intel"
-          walk_formula(block, rel_path, state, os: os, arch: :intel, in_test: in_test)
+          walk_formula(block, rel_path, state, os: os, arch: :intel, in_livecheck: in_livecheck)
           return
         when "test"
           state[:has_test] = true
-          walk_formula(block, rel_path, state, os: os, arch: arch, in_test: true)
+          walk_formula(block, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck)
           return
         when "livecheck"
+          walk_formula(block, rel_path, state, os: os, arch: arch, in_livecheck: true)
           return
         when "define_method"
-          if args[0] && extract_symbol(args[0]) == "install"
-            state[:has_install] = true
-          end
-          walk_formula(block, rel_path, state, os: os, arch: arch, in_test: in_test)
+          state[:has_install] = true if args[0] && extract_symbol(args[0]) == "install"
+          walk_formula(block, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck)
           return
         end
-        inspect_formula_call(cname, args, line, rel_path, state, os: os, arch: arch, in_test: in_test)
+        inspect_formula_call(cname, args, line, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck)
       end
-      walk_formula(block, rel_path, state, os: os, arch: arch, in_test: in_test)
+      walk_formula(block, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck)
       return
     when :if, :elsif
       cond_arch = cpu_condition_from_expr(node[1])
-      walk_formula(node[2], rel_path, state, os: os, arch: cond_arch || arch, in_test: in_test)
-      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_test: in_test) if node[3]
+      walk_formula(node[2], rel_path, state, os: os, arch: cond_arch || arch, in_livecheck: in_livecheck)
+      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck) if node[3]
       return
     end
 
     info = call_name_and_args(node)
     if info
       cname, args, line = info
-      inspect_formula_call(cname, args, line, rel_path, state, os: os, arch: arch, in_test: in_test)
+      inspect_formula_call(cname, args, line, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck)
+      recv = call_receiver_node(node)
+      walk_formula(recv, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck) if recv
+      args.each { |arg| walk_formula(arg, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck) }
+      return
     end
 
     node.each do |child|
-      walk_formula(child, rel_path, state, os: os, arch: arch, in_test: in_test) if child.is_a?(Array)
+      walk_formula(child, rel_path, state, os: os, arch: arch, in_livecheck: in_livecheck) if child.is_a?(Array)
     end
   end
 
-  def inspect_formula_call(cname, args, line, rel_path, state, os:, arch:, in_test:)
-    base_name = cname.split(".").last
+  def inspect_formula_call(cname, args, line, rel_path, state, os:, arch:, in_livecheck:)
+    check_dangerous_call(cname, line, rel_path, DANGEROUS_RUBY_CALLS)
 
-    if DANGEROUS_RUBY_CALLS.include?(base_name) || cname.start_with?("Open3.") || cname == "IO.popen"
-      add_error(rel_path, "disallowed execution call `#{cname}` on line #{line}")
+    if cname == "system"
+      args.each do |arg|
+        cmd = extract_string(arg)
+        if cmd && cmd.match?(DANGEROUS_SHELL_SYSTEM_RE)
+          add_error(rel_path, "unsafe shell `system` command on line #{line}: #{cmd.inspect}")
+        end
+      end
+      return
     end
+
+    return if in_livecheck
 
     case cname
     when "desc"
@@ -535,33 +409,20 @@ class TapSecurityValidator
       state[:homepage] = url
       check_url_policy(rel_path, "homepage", url, line)
     when "version"
-      ver = extract_string(args[0])
-      sym = extract_symbol(args[0])
-      if sym == "latest" || ver == "latest"
-        add_error(rel_path, "floating `version :latest` is disallowed on line #{line}")
-      else
-        state[:version] = ver
-      end
+      is_latest, ver = check_version_latest(rel_path, args[0], line)
+      state[:version] = ver unless is_latest
     when "license"
       state[:license_line] ||= line
     when "head"
       state[:head_line] ||= line
       url = extract_string(args[0])
-      state[:heads] << { url: url, line: line }
       check_url_policy(rel_path, "head", url, line)
     when "url"
       url = extract_string(args[0])
       state[:urls] << { url: url, line: line, os: os, arch: arch }
       check_url_policy(rel_path, "url", url, line)
     when "sha256"
-      if extract_symbol(args[0]) == "no_check"
-        add_error(rel_path, "`sha256 :no_check` is disallowed on line #{line}")
-        state[:sha256s] << { value: nil, line: line }
-      else
-        val = extract_string(args[0])
-        ok = check_sha256_value(rel_path, val, line)
-        state[:sha256s] << { value: (ok ? val : nil), line: line }
-      end
+      record_sha256_node(rel_path, args[0], line, state)
     when "conflicts_with"
       args.each do |arg|
         extract_hash_pairs(arg).each do |k, _v|
@@ -570,28 +431,6 @@ class TapSecurityValidator
           end
         end
       end
-    when "system"
-      args.each do |arg|
-        cmd = extract_string(arg)
-        if cmd && cmd.match?(DANGEROUS_SHELL_SYSTEM_RE)
-          add_error(rel_path, "unsafe shell `system` command on line #{line}: #{cmd.inspect}")
-        end
-      end
-    end
-  end
-
-  def extract_const_name(node)
-    return nil unless node.is_a?(Array)
-
-    case node[0]
-    when :const_ref, :var_ref
-      node[1].is_a?(Array) ? node[1][1] : nil
-    when :const_path_ref
-      [extract_const_name(node[1]), node[2][1]].compact.join("::")
-    when :top_const_ref
-      "::#{node[1][1]}"
-    else
-      nil
     end
   end
 
@@ -605,13 +444,12 @@ class TapSecurityValidator
     Dir.glob(cask_dir.join("*.rb").to_s).sort.each do |file|
       rel_path = rel(file)
       name = File.basename(file, ".rb")
-      ast, = parse_ruby_ast(file)
+      ast = parse_ruby_ast(file)
       next if ast.nil?
 
       state = {
         tokens: [],
         version: nil,
-        version_line: nil,
         urls: [],
         sha256s: [],
         has_arch_stanza: false,
@@ -622,6 +460,7 @@ class TapSecurityValidator
         artifacts: [],
         binaries: [],
         has_macos_dep: false,
+        depends_on_entries: [],
         zap_line: nil,
         caveats_line: nil,
         has_livecheck: false,
@@ -650,15 +489,21 @@ class TapSecurityValidator
         add_error(rel_path, "arch stanza declares #{state[:arch_keys].inspect} without matching per-arch sha256 values")
       end
 
-      valid_shas = state[:sha256s].map { |e| e[:value] }.compact
-      if valid_shas.length > 1 && valid_shas.uniq.length != valid_shas.length
-        add_error(rel_path, "duplicate sha256 values across architectures")
-      end
+      check_duplicate_sha256s(rel_path, state[:sha256s], "duplicate sha256 values across architectures")
 
       needs_macos = state[:artifacts].any? { |a| MACOS_ONLY_CASK_ARTIFACTS.include?(a) } ||
                     state[:urls].any? { |u| u[:url].is_a?(String) && u[:url].match?(/\.(?:dmg|pkg)(?:\?|\z)/i) }
       if needs_macos && !state[:has_macos_dep]
         add_error(rel_path, "macOS-only cask must declare `depends_on :macos` or `depends_on macos:`")
+      end
+
+      state[:depends_on_entries].each_cons(2) do |prev, curr|
+        if prev[:key] > curr[:key]
+          add_error(
+            rel_path,
+            "`depends_on` out of order: `#{curr[:key]}` (line #{curr[:line]}) must precede `#{prev[:key]}` (line #{prev[:line]})"
+          )
+        end
       end
 
       if state[:zap_line] && state[:caveats_line] && state[:zap_line] > state[:caveats_line]
@@ -707,7 +552,6 @@ class TapSecurityValidator
     if info && info[0] == "version" && state[:version].nil?
       ver = extract_string(info[1][0])
       state[:version] = ver if ver
-      state[:version_line] = info[2]
     end
     node.each { |child| find_cask_version(child, state) if child.is_a?(Array) }
   end
@@ -726,6 +570,9 @@ class TapSecurityValidator
       info = call_name_and_args(call)
       if info
         cname, args, line = info
+        recv = call_receiver_node(call)
+        walk_cask(recv, rel_path, state, vars: vars, in_livecheck: in_livecheck) if recv
+        args.each { |arg| walk_cask(arg, rel_path, state, vars: vars, in_livecheck: in_livecheck) }
         if cname == "cask"
           tok = extract_string(args[0])
           state[:tokens] << tok if tok
@@ -749,6 +596,10 @@ class TapSecurityValidator
     if info
       cname, args, line = info
       inspect_cask_call(cname, args, line, rel_path, state, vars: vars, in_livecheck: in_livecheck)
+      recv = call_receiver_node(node)
+      walk_cask(recv, rel_path, state, vars: vars, in_livecheck: in_livecheck) if recv
+      args.each { |arg| walk_cask(arg, rel_path, state, vars: vars, in_livecheck: in_livecheck) }
+      return
     end
 
     node.each do |child|
@@ -757,23 +608,15 @@ class TapSecurityValidator
   end
 
   def inspect_cask_call(cname, args, line, rel_path, state, vars:, in_livecheck:)
-    base_name = cname.split(".").last
-
-    if CASK_DANGEROUS_CALLS.include?(base_name) || cname.start_with?("Open3.") || cname == "IO.popen"
-      add_error(rel_path, "disallowed execution call `#{cname}` on line #{line}")
-    end
+    check_dangerous_call(cname, line, rel_path, CASK_DANGEROUS_CALLS)
 
     if DANGEROUS_CASK_STANZAS.include?(cname)
       add_error(rel_path, "disallowed cask execution hook `#{cname}` on line #{line}")
     end
 
-    # Check for sudo: true anywhere in cask DSL arguments
-    args.each do |arg|
-      extract_hash_pairs(arg).each do |k, v|
-        if k == "sudo" && v.is_a?(Array) && v[0] == :var_ref && v[1].is_a?(Array) && v[1][1] == "true"
-          add_error(rel_path, "disallowed `sudo: true` on line #{line}")
-        end
-      end
+    # Recursively detect sudo: true anywhere inside cask DSL arguments (including nested hashes).
+    if args.any? { |arg| has_nested_sudo_true?(arg) }
+      add_error(rel_path, "disallowed `sudo: true` on line #{line}")
     end
 
     if in_livecheck
@@ -783,12 +626,8 @@ class TapSecurityValidator
 
     case cname
     when "version"
-      sym = extract_symbol(args[0])
-      ver = extract_string(args[0])
-      if sym == "latest" || ver == "latest"
-        add_error(rel_path, "floating `version :latest` is disallowed on line #{line}")
-        state[:version] = nil
-      end
+      is_latest, = check_version_latest(rel_path, args[0], line)
+      state[:version] = nil if is_latest
     when "url"
       url = extract_string(args[0], vars)
       state[:urls] << { url: url, line: line }
@@ -808,24 +647,10 @@ class TapSecurityValidator
         extract_hash_pairs(arg).each { |k, _v| state[:arch_keys] << k if k }
       end
     when "sha256"
-      if extract_symbol(args[0]) == "no_check"
-        add_error(rel_path, "`sha256 :no_check` is disallowed on line #{line}")
-        state[:sha256s] << { value: nil, line: line }
-      elsif args[0].is_a?(Array) && [:bare_assoc_hash, :hash].include?(args[0][0])
-        extract_hash_pairs(args[0]).each do |_k, v|
-          if extract_symbol(v) == "no_check"
-            add_error(rel_path, "`sha256 :no_check` is disallowed on line #{line}")
-            state[:sha256s] << { value: nil, line: line }
-          else
-            val = extract_string(v)
-            ok = check_sha256_value(rel_path, val, line)
-            state[:sha256s] << { value: (ok ? val : nil), line: line }
-          end
-        end
+      if args[0].is_a?(Array) && [:bare_assoc_hash, :hash].include?(args[0][0])
+        extract_hash_pairs(args[0]).each { |_k, v| record_sha256_node(rel_path, v, line, state) }
       else
-        val = extract_string(args[0])
-        ok = check_sha256_value(rel_path, val, line)
-        state[:sha256s] << { value: (ok ? val : nil), line: line }
+        record_sha256_node(rel_path, args[0], line, state)
       end
     when "conflicts_with"
       args.each do |arg|
@@ -837,9 +662,16 @@ class TapSecurityValidator
       end
     when "depends_on"
       args.each do |arg|
-        state[:has_macos_dep] = true if extract_symbol(arg) == "macos"
+        sym = extract_symbol(arg)
+        if sym
+          state[:has_macos_dep] = true if sym == "macos"
+          state[:depends_on_entries] << { key: sym, line: line }
+        end
         extract_hash_pairs(arg).each do |k, _v|
+          next unless k
+
           state[:has_macos_dep] = true if k == "macos"
+          state[:depends_on_entries] << { key: k, line: line }
         end
       end
     when "installer"
@@ -887,8 +719,8 @@ class TapSecurityValidator
       shared_urls = f_urls & c_urls
       next if shared_urls.empty?
 
-      f_shas = fstate[:sha256s].map { |s| s[:value] }.compact.uniq
-      c_shas = cstate[:sha256s].map { |s| s[:value] }.compact.uniq
+      f_shas = fstate[:sha256s].map { |s| s[:value] }.compact.uniq.sort
+      c_shas = cstate[:sha256s].map { |s| s[:value] }.compact.uniq.sort
       if !f_shas.empty? && !c_shas.empty? && f_shas != c_shas
         add_error(
           "Formula/#{name}.rb & Casks/#{name}.rb",
@@ -899,6 +731,20 @@ class TapSecurityValidator
   end
 
   # ---- GitHub Actions workflow validation ----
+
+  def validate_workflow_permissions(rel_path, perms, scope_label, require_present:)
+    if perms.nil?
+      add_error(rel_path, "workflow must declare explicit top-level `permissions`") if require_present
+    elsif perms == "write-all"
+      add_error(rel_path, "#{scope_label} must not grant `permissions: write-all`")
+    elsif perms.is_a?(Hash)
+      perms.each do |scope, level|
+        if level.to_s == "write"
+          add_error(rel_path, "#{scope_label} permission `#{scope}: write` violates least-privilege read-only policy")
+        end
+      end
+    end
+  end
 
   def validate_workflows
     wf_dir = @root.join(".github", "workflows")
@@ -920,26 +766,12 @@ class TapSecurityValidator
 
       # YAML 1.1 parses unquoted `on:` as boolean `true`
       triggers = data.key?("on") ? data["on"] : data[true]
-      if triggers.is_a?(Hash) && triggers.key?("pull_request_target")
-        add_error(rel_path, "disallowed `pull_request_target` trigger")
-      elsif triggers.is_a?(Array) && triggers.include?("pull_request_target")
-        add_error(rel_path, "disallowed `pull_request_target` trigger")
-      elsif triggers == "pull_request_target"
+      trigger_names = triggers.is_a?(Hash) ? triggers.keys : Array(triggers)
+      if trigger_names.include?("pull_request_target")
         add_error(rel_path, "disallowed `pull_request_target` trigger")
       end
 
-      perms = data["permissions"]
-      if perms.nil?
-        add_error(rel_path, "workflow must declare explicit top-level `permissions`")
-      elsif perms == "write-all"
-        add_error(rel_path, "workflow must not grant `permissions: write-all`")
-      elsif perms.is_a?(Hash)
-        perms.each do |scope, level|
-          if level.to_s == "write"
-            add_error(rel_path, "top-level permission `#{scope}: write` violates least-privilege read-only policy")
-          end
-        end
-      end
+      validate_workflow_permissions(rel_path, data["permissions"], "top-level", require_present: true)
 
       jobs = data["jobs"]
       unless jobs.is_a?(Hash) && !jobs.empty?
@@ -949,6 +781,8 @@ class TapSecurityValidator
 
       jobs.each do |job_id, job|
         next unless job.is_a?(Hash)
+
+        validate_workflow_permissions(rel_path, job["permissions"], "job `#{job_id}`", require_present: false)
 
         timeout = job["timeout-minutes"]
         unless timeout.is_a?(Integer) && timeout > 0
@@ -993,7 +827,7 @@ class TapSecurityValidator
       d = @root.join(dir)
       next unless d.directory?
 
-      Dir.glob(d.join("*").to_s).sort.each do |entry|
+      Dir.glob(d.join("**", "*").to_s).sort.each do |entry|
         next unless File.file?(entry)
         next if dir == "scripts" && File.basename(entry).start_with?("test-")
         next if File.basename(entry) == "check-tap-security"
@@ -1024,11 +858,14 @@ class TapSecurityValidator
       p = @root.join(f)
       candidates << p if p.file?
     end
-    %w[Formula Casks scripts .github].each do |dir|
+    %w[Formula Casks scripts .github docs].each do |dir|
       d = @root.join(dir)
       next unless d.directory?
 
-      Dir.glob(d.join("**", "*").to_s).sort.each do |entry|
+      Dir.glob(d.join("**", "*").to_s, File::FNM_DOTMATCH).sort.each do |entry|
+        base = File.basename(entry)
+        next if base == "." || base == ".."
+
         candidates << Pathname(entry) if File.file?(entry)
       end
     end

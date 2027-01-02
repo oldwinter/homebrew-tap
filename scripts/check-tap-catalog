@@ -201,14 +201,7 @@ for kind in formula cask; do
       expected="$name"
       declarations="$(extract_cask_declarations "$entry")"
     fi
-    if [[ -z "$declarations" ]]; then
-      declaration_count=0
-      declaration=""
-    else
-      declaration_count="$(printf '%s\n' "$declarations" | awk '{ count++ } END { print count + 0 }')"
-      declaration="$(printf '%s\n' "$declarations" | awk 'NR == 1 { print; exit }')"
-    fi
-    if [[ "$declaration_count" -ne 1 || "$declaration" != "$expected" ]]; then
+    if [[ -z "$declarations" || "$declarations" == *$'\n'* || "$declarations" != "$expected" ]]; then
       printf 'check-tap-catalog: %s/%s.rb must declare exactly %s\n' "$directory" "$name" "$expected" >&2
       mismatch=1
     fi
@@ -330,23 +323,28 @@ for kind in formula cask; do
     }
   ' "$readme" >"$tmp/parsed"
 
-  awk -F '\t' '$1 == "ENTRY" { print $2 }' "$tmp/parsed" >"$tmp/listed.raw"
-  awk -F '\t' '$1 == "INVALID" { print substr($0, 9) }' "$tmp/parsed" >"$tmp/invalid"
-  awk -F '\t' '$1 == "DUPLICATE_HEADING" { print $2 }' "$tmp/parsed" >"$tmp/dup_headings"
-
-  while IFS= read -r dup_heading; do
-    printf 'check-tap-catalog: README duplicate section heading: %s\n' "$dup_heading" >&2
-    mismatch=1
-  done <"$tmp/dup_headings"
-
-  while IFS= read -r bad_entry; do
-    printf 'check-tap-catalog: README %s invalid %s entry: %s\n' "$section" "$kind" "$bad_entry" >&2
-    mismatch=1
-  done <"$tmp/invalid"
+  : >"$tmp/listed.raw"
+  while IFS= read -r parsed_line; do
+    tag="${parsed_line%%$'\t'*}"
+    payload="${parsed_line#*$'\t'}"
+    case "$tag" in
+      ENTRY)
+        printf '%s\n' "$payload" >>"$tmp/listed.raw"
+        ;;
+      INVALID)
+        printf 'check-tap-catalog: README %s invalid %s entry: %s\n' "$section" "$kind" "$payload" >&2
+        mismatch=1
+        ;;
+      DUPLICATE_HEADING)
+        printf 'check-tap-catalog: README duplicate section heading: %s\n' "$payload" >&2
+        mismatch=1
+        ;;
+    esac
+  done <"$tmp/parsed"
 
   sort -- "$tmp/listed.raw" >"$tmp/listed.sorted"
   uniq -d -- "$tmp/listed.sorted" >"$tmp/duplicates"
-  sort -u -- "$tmp/listed.sorted" >"$tmp/listed"
+  uniq -- "$tmp/listed.sorted" >"$tmp/listed"
 
   while IFS= read -r token; do
     printf 'check-tap-catalog: README %s duplicate %s: %s\n' "$section" "$kind" "$token" >&2
