@@ -7,15 +7,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --version|-v)
       if [[ $# -ne 1 ]]; then
-        echo "--version does not accept arguments" >&2
+        printf '%s\n' "--version does not accept arguments" >&2
         exit 1
       fi
-      echo "${VERSION}"
+      printf '%s\n' "${VERSION}"
       exit 0
       ;;
     --help|-h)
       if [[ $# -ne 1 ]]; then
-        echo "--help does not accept arguments" >&2
+        printf '%s\n' "--help does not accept arguments" >&2
         exit 1
       fi
       cat <<'EOF'
@@ -33,7 +33,7 @@ EOF
       break
       ;;
     -*)
-      echo "unknown option: $1" >&2
+      printf 'unknown option: %s\n' "$1" >&2
       exit 1
       ;;
     *)
@@ -43,7 +43,7 @@ EOF
 done
 
 if [[ $# -gt 0 ]]; then
-  echo "Hello, $*!"
+  printf 'Hello, %s!\n' "$*"
 else
-  echo "Hello from oldwinter Homebrew tap!"
+  printf '%s\n' "Hello from oldwinter Homebrew tap!"
 fi

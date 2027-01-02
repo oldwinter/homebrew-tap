@@ -7,9 +7,21 @@ cask "nekong" do
   desc "Local-first Electron AI agent desktop app"
   homepage "https://github.com/oldwinter/nekong"
 
+  livecheck do
+    url :url
+    regex(/^nekong-v?(\d+(?:\.\d+)+)$/i)
+    strategy :github_releases
+  end
+
+  depends_on :macos
   depends_on arch: :arm64
 
   app "Nekong.app"
+
+  zap trash: [
+    "~/Library/Application Support/Nekong",
+    "~/Library/Logs/Nekong",
+  ]
 
   caveats <<~EOS
     Open the installed app with:
@@ -18,11 +30,7 @@ cask "nekong" do
     First launch walks through Language, Provider, and First workspace.
 
     This package is not notarized. If Gatekeeper blocks the first start,
-    Control-click Nekong.app and choose Open.
+    open System Settings > Privacy & Security and click Open Anyway
+    (on older macOS, Control-click Nekong.app and choose Open).
   EOS
-
-  zap trash: [
-    "~/Library/Application Support/Nekong",
-    "~/Library/Logs/Nekong",
-  ]
 end

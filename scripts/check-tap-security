@@ -1,0 +1,1093 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Offline supply-chain security, Homebrew DSL, secret, and workflow guardrail validator.
+
+require "optparse"
+require "pathname"
+require "ripper"
+require "set"
+require "yaml"
+
+SHA256_RE = /\A[0-9a-f]{64}\z/.freeze
+EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ZERO_SHA256 = ("0" * 64).freeze
+SHA40_RE = /\A[0-9a-f]{40}\z/.freeze
+
+MACOS_ONLY_CASK_ARTIFACTS = Set.new(%w[
+  app pkg prefpane qlplugin screen_saver service suite
+]).freeze
+
+ALL_CASK_ARTIFACTS = Set.new(%w[
+  app app_image artifact audio_unit_plugin binary colorpicker dictionary
+  font input_method installer internet_plugin keyboard_layout mdimporter
+  pkg prefpane qlplugin screen_saver service stage_only suite vst_plugin vst3_plugin
+]).freeze
+
+DANGEROUS_CASK_STANZAS = Set.new(%w[
+  preflight postflight uninstall_preflight uninstall_postflight
+]).freeze
+
+DANGEROUS_RUBY_CALLS = Set.new(%w[
+  eval instance_eval class_eval module_eval exec spawn popen
+]).freeze
+
+CASK_DANGEROUS_CALLS = (DANGEROUS_RUBY_CALLS | Set.new(%w[system system_command])).freeze
+
+BROAD_ZAP_PATHS = Set.new([
+  "~",
+  "~/",
+  "~/Library",
+  "~/Library/",
+  "~/Library/Application Support",
+  "~/Library/Application Support/",
+  "~/Library/Caches",
+  "~/Library/Caches/",
+  "~/Library/Logs",
+  "~/Library/Logs/",
+  "~/Library/Preferences",
+  "~/Library/Preferences/",
+  "/",
+  "/Applications",
+  "/Applications/",
+  "/Library",
+  "/Library/",
+  "/usr",
+  "/usr/local",
+  "/opt",
+  "/opt/homebrew",
+]).freeze
+
+SECRET_RULES = [
+  ["GitHub token", /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,})\b/],
+  ["AWS access key", /\bAKIA[0-9A-Z]{16}\b/],
+  ["private key header", /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/],
+  ["Slack token", /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/],
+  ["API secret key", /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{24,}\b/],
+  ["URL embedded credentials", %r{https?://[^\s/:@"'`]+:[^\s/@"'`]+@[^\s/"'`]+}],
+].freeze
+
+# Build obsolete tap-name patterns without embedding literal stale strings verbatim.
+OBSOLETE_TAP_PATTERNS = [
+  Regexp.new("github\\.com/oldwinter/" + "homebrew(?:[\"\\s'/]|\\z)"),
+  Regexp.new("oldwinter/" + "homebrew-homebrew"),
+  Regexp.new("oldwinter/" + "homebrew\\s+tap"),
+  Regexp.new("brew\\s+tap\\s+oldwinter/" + "homebrew(?:\\s|\\z)"),
+].freeze
+
+DANGEROUS_SHELL_SYSTEM_RE = /(?:\|\s*(?:ba|z|da)?sh\b|`|\$\(|\bcurl\b|\bwget\b)/.freeze
+
+UNTRUSTED_GHA_EXPR_RE = /\$\{\{\s*github\.(?:event\.|head_ref\b|actor\b)/.freeze
+
+class TapSecurityValidator
+  attr_reader :errors
+
+  def initialize(root)
+    @root = Pathname(root).realpath
+    @errors = []
+  end
+
+  def validate!
+    formula_records = validate_formulas
+    cask_records = validate_casks
+    validate_cross_artifacts(formula_records, cask_records)
+    validate_workflows
+    validate_obsolete_tap_refs
+    validate_secrets
+    @errors.empty?
+  end
+
+  private
+
+  def add_error(rel_path, message)
+    @errors << "#{rel_path}: #{message}"
+  end
+
+  def rel(path)
+    Pathname(path).relative_path_from(@root).to_s
+  rescue ArgumentError
+    path.to_s
+  end
+
+  def expected_formula_class(name)
+    return nil unless name.match?(/\A[a-z][a-z0-9]*(-[a-z0-9]+)*\z/)
+
+    name.split("-").map { |part| part[0].upcase + part[1..] }.join
+  end
+
+  # ---- AST helpers (Ruby stdlib Ripper::SexpBuilder, compatible with Ruby 3.x & 4.x) ----
+
+  def parse_ruby_ast(path)
+    source = File.read(path, encoding: "UTF-8")
+    sexp = Ripper.sexp(source)
+    if sexp.nil?
+      add_error(rel(path), "Ruby syntax error")
+      return [nil, source]
+    end
+    [sexp, source]
+  rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError => e
+    add_error(rel(path), "invalid UTF-8 encoding: #{e.message}")
+    [nil, nil]
+  end
+
+  def extract_string(node, vars = {})
+    return nil unless node.is_a?(Array)
+
+    case node[0]
+    when :string_literal
+      extract_string(node[1], vars)
+    when :string_content
+      parts = node[1..].map { |child| extract_string_part(child, vars) }
+      return nil if parts.any?(&:nil?)
+
+      parts.join
+    when :@tstring_content
+      node[1]
+    else
+      nil
+    end
+  end
+
+  def extract_string_part(node, vars)
+    return nil unless node.is_a?(Array)
+
+    case node[0]
+    when :@tstring_content
+      node[1]
+    when :string_embexpr
+      stmts = node[1]
+      if stmts.is_a?(Array) && stmts.length == 1
+        expr = stmts[0]
+        if expr.is_a?(Array) && expr[0] == :vcall && expr[1].is_a?(Array) && expr[1][0] == :@ident
+          var_name = expr[1][1]
+          return vars[var_name] if vars.key?(var_name)
+        end
+      end
+      "\#{...}"
+    else
+      nil
+    end
+  end
+
+  def extract_symbol(node)
+    return nil unless node.is_a?(Array)
+
+    case node[0]
+    when :symbol_literal
+      extract_symbol(node[1])
+    when :symbol
+      tok = node[1]
+      tok.is_a?(Array) ? tok[1] : nil
+    when :@label
+      node[1].chomp(":")
+    else
+      nil
+    end
+  end
+
+  def extract_arg_list(args_node)
+    return [] unless args_node.is_a?(Array)
+
+    case args_node[0]
+    when :args_add_block
+      args = args_node[1]
+      args.is_a?(Array) ? args : []
+    when :arg_paren
+      extract_arg_list(args_node[1])
+    else
+      []
+    end
+  end
+
+  def extract_hash_pairs(node)
+    return [] unless node.is_a?(Array)
+
+    case node[0]
+    when :bare_assoc_hash
+      pairs_from_assoc_list(node[1])
+    when :hash
+      assoc = node[1]
+      assoc.is_a?(Array) && assoc[0] == :assoclist_from_args ? pairs_from_assoc_list(assoc[1]) : []
+    else
+      []
+    end
+  end
+
+  def pairs_from_assoc_list(list)
+    return [] unless list.is_a?(Array)
+
+    list.filter_map do |item|
+      next unless item.is_a?(Array) && item[0] == :assoc_new
+
+      key = extract_symbol(item[1]) || extract_string(item[1])
+      [key, item[2]]
+    end
+  end
+
+  def extract_array_strings(node, vars = {})
+    return [] unless node.is_a?(Array)
+
+    if node[0] == :array
+      items = node[1]
+      return [] unless items.is_a?(Array)
+
+      items.filter_map { |el| extract_string(el, vars) }
+    else
+      str = extract_string(node, vars)
+      str ? [str] : []
+    end
+  end
+
+  def node_line(node)
+    return nil unless node.is_a?(Array)
+
+    if node[0].is_a?(Symbol) && node[0].to_s.start_with?("@") && node[2].is_a?(Array)
+      return node[2][0]
+    end
+    node.each do |child|
+      line = node_line(child)
+      return line if line
+    end
+    nil
+  end
+
+  def call_name_and_args(node)
+    return nil unless node.is_a?(Array)
+
+    case node[0]
+    when :command
+      ident = node[1]
+      return nil unless ident.is_a?(Array) && ident[0] == :@ident
+
+      [ident[1], extract_arg_list(node[2]), node_line(ident)]
+    when :fcall
+      ident = node[1]
+      return nil unless ident.is_a?(Array) && ident[0] == :@ident
+
+      [ident[1], [], node_line(ident)]
+    when :method_add_arg
+      inner = node[1]
+      if inner.is_a?(Array) && inner[0] == :fcall && inner[1].is_a?(Array)
+        [inner[1][1], extract_arg_list(node[2]), node_line(inner[1])]
+      elsif inner.is_a?(Array) && inner[0] == :call && inner[3].is_a?(Array) && inner[3][0] == :@ident
+        receiver = receiver_name(inner[1])
+        full = receiver ? "#{receiver}.#{inner[3][1]}" : inner[3][1]
+        [full, extract_arg_list(node[2]), node_line(inner[3])]
+      end
+    when :command_call
+      receiver = receiver_name(node[1])
+      method_tok = node[3]
+      return nil unless method_tok.is_a?(Array) && method_tok[0] == :@ident
+
+      full = receiver ? "#{receiver}.#{method_tok[1]}" : method_tok[1]
+      [full, extract_arg_list(node[4]), node_line(method_tok)]
+    when :vcall
+      ident = node[1]
+      return nil unless ident.is_a?(Array) && ident[0] == :@ident
+
+      [ident[1], [], node_line(ident)]
+    end
+  end
+
+  def receiver_name(node)
+    return nil unless node.is_a?(Array)
+
+    case node[0]
+    when :var_ref
+      node[1].is_a?(Array) ? node[1][1] : nil
+    when :const_path_ref
+      left = receiver_name(node[1])
+      right = node[2].is_a?(Array) ? node[2][1] : nil
+      [left, right].compact.join("::")
+    when :top_const_ref
+      node[1].is_a?(Array) ? "::#{node[1][1]}" : nil
+    else
+      nil
+    end
+  end
+
+  def cpu_condition_from_expr(expr)
+    text = collect_identifiers(expr)
+    if text.include?("Hardware::CPU.intel?") || (text.include?("CPU") && text.include?("intel?"))
+      :intel
+    elsif text.include?("Hardware::CPU.arm?") || (text.include?("CPU") && text.include?("arm?"))
+      :arm
+    else
+      nil
+    end
+  end
+
+  def collect_identifiers(node, out = [])
+    return out unless node.is_a?(Array)
+
+    if node[0] == :@ident || node[0] == :@const
+      out << node[1]
+    else
+      node.each { |child| collect_identifiers(child, out) if child.is_a?(Array) }
+    end
+    out
+  end
+
+  def check_url_policy(rel_path, kind, url, line)
+    if url.nil?
+      add_error(rel_path, "#{kind} on line #{line} must be a string literal")
+      return
+    end
+    unless url.start_with?("https://")
+      add_error(rel_path, "#{kind} on line #{line} must use https:// (got #{url.inspect})")
+    end
+    if url.match?(%r{https?://[^\s/:@]+:[^\s/@]+@})
+      add_error(rel_path, "#{kind} on line #{line} must not embed credentials")
+    end
+    if url.match?(%r{/releases/latest(?:/|\z)})
+      add_error(rel_path, "#{kind} on line #{line} must not use floating /releases/latest URL")
+    end
+  end
+
+  def check_sha256_value(rel_path, value, line)
+    unless value.is_a?(String) && value.match?(SHA256_RE)
+      add_error(rel_path, "sha256 on line #{line} must be 64 lowercase hex characters (got #{value.inspect})")
+      return false
+    end
+    if value == ZERO_SHA256
+      add_error(rel_path, "sha256 on line #{line} must not be all-zeros placeholder")
+      return false
+    end
+    if value == EMPTY_SHA256
+      add_error(rel_path, "sha256 on line #{line} matches the empty-file SHA-256 digest")
+      return false
+    end
+    true
+  end
+
+  # ---- Formula validation ----
+
+  def validate_formulas
+    records = {}
+    formula_dir = @root.join("Formula")
+    return records unless formula_dir.directory?
+
+    Dir.glob(formula_dir.join("*.rb").to_s).sort.each do |file|
+      rel_path = rel(file)
+      name = File.basename(file, ".rb")
+      ast, = parse_ruby_ast(file)
+      next if ast.nil?
+
+      state = {
+        classes: [],
+        desc: nil,
+        homepage: nil,
+        version: nil,
+        license_line: nil,
+        head_line: nil,
+        heads: [],
+        urls: [],
+        sha256s: [],
+        has_install: false,
+        has_test: false,
+      }
+
+      walk_formula(ast, rel_path, state, os: nil, arch: nil, in_test: false)
+
+      expected_cls = expected_formula_class(name)
+      if expected_cls.nil?
+        add_error(rel_path, "unsupported formula filename #{File.basename(file)}")
+      elsif state[:classes] != [expected_cls]
+        add_error(rel_path, "must declare exactly one `class #{expected_cls} < Formula` (found #{state[:classes].inspect})")
+      end
+
+      add_error(rel_path, "missing non-empty `desc` stanza") if state[:desc].nil? || state[:desc].strip.empty?
+      add_error(rel_path, "missing `homepage` stanza") if state[:homepage].nil?
+      add_error(rel_path, "missing `install` method") unless state[:has_install]
+      add_error(rel_path, "missing `test do` block") unless state[:has_test]
+
+      if state[:urls].empty? && state[:heads].empty?
+        add_error(rel_path, "formula must declare at least one `url` or `head`")
+      end
+
+      if state[:urls].length != state[:sha256s].length
+        add_error(
+          rel_path,
+          "every `url` must have a matching `sha256` (urls=#{state[:urls].length}, sha256s=#{state[:sha256s].length})"
+        )
+      end
+
+      valid_shas = state[:sha256s].map { |entry| entry[:value] }.compact
+      if valid_shas.length > 1 && valid_shas.uniq.length != valid_shas.length
+        add_error(rel_path, "duplicate sha256 values detected across platform/architecture blocks")
+      end
+
+      if state[:license_line] && state[:head_line] && state[:license_line] > state[:head_line]
+        add_error(rel_path, "`license` (line #{state[:license_line]}) must precede `head` (line #{state[:head_line]})")
+      end
+
+      state[:urls].each do |entry|
+        u = entry[:url]
+        next unless u.is_a?(String)
+
+        if state[:version] && !u.include?(state[:version])
+          add_error(rel_path, "url on line #{entry[:line]} does not match declared version #{state[:version].inspect}")
+        end
+        if entry[:os] == :macos && u.match?(/\blinux\b/i)
+          add_error(rel_path, "on_macos url on line #{entry[:line]} references linux")
+        elsif entry[:os] == :linux && u.match?(/\b(?:darwin|macos)\b/i)
+          add_error(rel_path, "on_linux url on line #{entry[:line]} references darwin/macos")
+        end
+        if entry[:arch] == :intel && u.match?(/(?:arm64|aarch64)/i)
+          add_error(rel_path, "intel url on line #{entry[:line]} references arm64/aarch64")
+        elsif entry[:arch] == :arm && u.match?(/(?:amd64|x86_64|x64)/i)
+          add_error(rel_path, "arm url on line #{entry[:line]} references amd64/x86_64")
+        end
+      end
+
+      records[name] = state
+    end
+
+    records
+  end
+
+  def walk_formula(node, rel_path, state, os:, arch:, in_test:)
+    return unless node.is_a?(Array)
+
+    case node[0]
+    when :class
+      cls_name = extract_const_name(node[1])
+      super_name = extract_const_name(node[2])
+      if super_name == "Formula" || super_name == "::Formula"
+        state[:classes] << cls_name
+      end
+      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_test: in_test)
+      return
+    when :def
+      method_tok = node[1]
+      state[:has_install] = true if method_tok.is_a?(Array) && method_tok[1] == "install"
+      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_test: in_test)
+      return
+    when :xstring_literal
+      add_error(rel_path, "disallowed shell backtick/%x execution on line #{node_line(node)}")
+      return
+    when :method_add_block
+      call = node[1]
+      block = node[2]
+      info = call_name_and_args(call)
+      if info
+        cname, args, line = info
+        case cname
+        when "on_macos"
+          walk_formula(block, rel_path, state, os: :macos, arch: arch, in_test: in_test)
+          return
+        when "on_linux"
+          walk_formula(block, rel_path, state, os: :linux, arch: arch, in_test: in_test)
+          return
+        when "on_arm"
+          walk_formula(block, rel_path, state, os: os, arch: :arm, in_test: in_test)
+          return
+        when "on_intel"
+          walk_formula(block, rel_path, state, os: os, arch: :intel, in_test: in_test)
+          return
+        when "test"
+          state[:has_test] = true
+          walk_formula(block, rel_path, state, os: os, arch: arch, in_test: true)
+          return
+        when "livecheck"
+          return
+        when "define_method"
+          if args[0] && extract_symbol(args[0]) == "install"
+            state[:has_install] = true
+          end
+          walk_formula(block, rel_path, state, os: os, arch: arch, in_test: in_test)
+          return
+        end
+        inspect_formula_call(cname, args, line, rel_path, state, os: os, arch: arch, in_test: in_test)
+      end
+      walk_formula(block, rel_path, state, os: os, arch: arch, in_test: in_test)
+      return
+    when :if, :elsif
+      cond_arch = cpu_condition_from_expr(node[1])
+      walk_formula(node[2], rel_path, state, os: os, arch: cond_arch || arch, in_test: in_test)
+      walk_formula(node[3], rel_path, state, os: os, arch: arch, in_test: in_test) if node[3]
+      return
+    end
+
+    info = call_name_and_args(node)
+    if info
+      cname, args, line = info
+      inspect_formula_call(cname, args, line, rel_path, state, os: os, arch: arch, in_test: in_test)
+    end
+
+    node.each do |child|
+      walk_formula(child, rel_path, state, os: os, arch: arch, in_test: in_test) if child.is_a?(Array)
+    end
+  end
+
+  def inspect_formula_call(cname, args, line, rel_path, state, os:, arch:, in_test:)
+    base_name = cname.split(".").last
+
+    if DANGEROUS_RUBY_CALLS.include?(base_name) || cname.start_with?("Open3.") || cname == "IO.popen"
+      add_error(rel_path, "disallowed execution call `#{cname}` on line #{line}")
+    end
+
+    case cname
+    when "desc"
+      state[:desc] = extract_string(args[0])
+    when "homepage"
+      url = extract_string(args[0])
+      state[:homepage] = url
+      check_url_policy(rel_path, "homepage", url, line)
+    when "version"
+      ver = extract_string(args[0])
+      sym = extract_symbol(args[0])
+      if sym == "latest" || ver == "latest"
+        add_error(rel_path, "floating `version :latest` is disallowed on line #{line}")
+      else
+        state[:version] = ver
+      end
+    when "license"
+      state[:license_line] ||= line
+    when "head"
+      state[:head_line] ||= line
+      url = extract_string(args[0])
+      state[:heads] << { url: url, line: line }
+      check_url_policy(rel_path, "head", url, line)
+    when "url"
+      url = extract_string(args[0])
+      state[:urls] << { url: url, line: line, os: os, arch: arch }
+      check_url_policy(rel_path, "url", url, line)
+    when "sha256"
+      if extract_symbol(args[0]) == "no_check"
+        add_error(rel_path, "`sha256 :no_check` is disallowed on line #{line}")
+        state[:sha256s] << { value: nil, line: line }
+      else
+        val = extract_string(args[0])
+        ok = check_sha256_value(rel_path, val, line)
+        state[:sha256s] << { value: (ok ? val : nil), line: line }
+      end
+    when "conflicts_with"
+      args.each do |arg|
+        extract_hash_pairs(arg).each do |k, _v|
+          if k == "cask"
+            add_error(rel_path, "`conflicts_with cask:` on line #{line} is ignored by Homebrew and breaks `brew audit --strict`")
+          end
+        end
+      end
+    when "system"
+      args.each do |arg|
+        cmd = extract_string(arg)
+        if cmd && cmd.match?(DANGEROUS_SHELL_SYSTEM_RE)
+          add_error(rel_path, "unsafe shell `system` command on line #{line}: #{cmd.inspect}")
+        end
+      end
+    end
+  end
+
+  def extract_const_name(node)
+    return nil unless node.is_a?(Array)
+
+    case node[0]
+    when :const_ref, :var_ref
+      node[1].is_a?(Array) ? node[1][1] : nil
+    when :const_path_ref
+      [extract_const_name(node[1]), node[2][1]].compact.join("::")
+    when :top_const_ref
+      "::#{node[1][1]}"
+    else
+      nil
+    end
+  end
+
+  # ---- Cask validation ----
+
+  def validate_casks
+    records = {}
+    cask_dir = @root.join("Casks")
+    return records unless cask_dir.directory?
+
+    Dir.glob(cask_dir.join("*.rb").to_s).sort.each do |file|
+      rel_path = rel(file)
+      name = File.basename(file, ".rb")
+      ast, = parse_ruby_ast(file)
+      next if ast.nil?
+
+      state = {
+        tokens: [],
+        version: nil,
+        version_line: nil,
+        urls: [],
+        sha256s: [],
+        has_arch_stanza: false,
+        arch_keys: [],
+        name_stanzas: [],
+        desc: nil,
+        homepage: nil,
+        artifacts: [],
+        binaries: [],
+        has_macos_dep: false,
+        zap_line: nil,
+        caveats_line: nil,
+        has_livecheck: false,
+        livecheck_has_regex: false,
+      }
+
+      # First pass: grab version literal so #{version} interpolation resolves accurately.
+      find_cask_version(ast, state)
+      vars = state[:version] ? { "version" => state[:version] } : {}
+
+      walk_cask(ast, rel_path, state, vars: vars, in_livecheck: false)
+
+      if state[:tokens] != [name]
+        add_error(rel_path, "must declare exactly one `cask #{name.inspect} do` (found #{state[:tokens].inspect})")
+      end
+
+      add_error(rel_path, "missing `version` stanza") if state[:version].nil?
+      add_error(rel_path, "missing `url` stanza") if state[:urls].empty?
+      add_error(rel_path, "missing `sha256` stanza") if state[:sha256s].empty?
+      add_error(rel_path, "missing `name` stanza") if state[:name_stanzas].empty?
+      add_error(rel_path, "missing non-empty `desc` stanza") if state[:desc].nil? || state[:desc].strip.empty?
+      add_error(rel_path, "missing `homepage` stanza") if state[:homepage].nil?
+      add_error(rel_path, "missing installable artifact stanza (app/binary/pkg/etc.)") if state[:artifacts].empty?
+
+      if state[:has_arch_stanza] && state[:sha256s].length < state[:arch_keys].length
+        add_error(rel_path, "arch stanza declares #{state[:arch_keys].inspect} without matching per-arch sha256 values")
+      end
+
+      valid_shas = state[:sha256s].map { |e| e[:value] }.compact
+      if valid_shas.length > 1 && valid_shas.uniq.length != valid_shas.length
+        add_error(rel_path, "duplicate sha256 values across architectures")
+      end
+
+      needs_macos = state[:artifacts].any? { |a| MACOS_ONLY_CASK_ARTIFACTS.include?(a) } ||
+                    state[:urls].any? { |u| u[:url].is_a?(String) && u[:url].match?(/\.(?:dmg|pkg)(?:\?|\z)/i) }
+      if needs_macos && !state[:has_macos_dep]
+        add_error(rel_path, "macOS-only cask must declare `depends_on :macos` or `depends_on macos:`")
+      end
+
+      if state[:zap_line] && state[:caveats_line] && state[:zap_line] > state[:caveats_line]
+        add_error(rel_path, "`zap` (line #{state[:zap_line]}) must precede `caveats` (line #{state[:caveats_line]})")
+      end
+
+      state[:urls].each do |entry|
+        u = entry[:url]
+        next unless u.is_a?(String)
+
+        if u.include?("github.com/oldwinter/homebrew-tap/")
+          unless state[:has_livecheck] && state[:livecheck_has_regex]
+            add_error(rel_path, "cask sharing `oldwinter/homebrew-tap` tag namespace must declare `livecheck` with scoped `regex`")
+          end
+        end
+
+        if name == "nekong" && u.include?("github.com/oldwinter/nekong/releases/")
+          add_error(rel_path, "nekong cask url must point to public release assets, not oldwinter/nekong/releases/")
+        end
+
+        if (m = u.match(%r{\Ahttps://github\.com/[^/]+/([^/]+)/archive/refs/tags/v([^/]+)\.tar\.gz\z}))
+          repo_slug = m[1]
+          tag_ver = m[2]
+          expected_prefix = "#{repo_slug}-#{tag_ver}/"
+          state[:binaries].each do |bin_entry|
+            unless bin_entry[:path].start_with?(expected_prefix)
+              add_error(
+                rel_path,
+                "binary path #{bin_entry[:path].inspect} on line #{bin_entry[:line]} must start with #{expected_prefix.inspect}"
+              )
+            end
+          end
+        end
+      end
+
+      records[name] = state
+    end
+
+    records
+  end
+
+  def find_cask_version(node, state)
+    return unless node.is_a?(Array)
+
+    info = call_name_and_args(node)
+    if info && info[0] == "version" && state[:version].nil?
+      ver = extract_string(info[1][0])
+      state[:version] = ver if ver
+      state[:version_line] = info[2]
+    end
+    node.each { |child| find_cask_version(child, state) if child.is_a?(Array) }
+  end
+
+  def walk_cask(node, rel_path, state, vars:, in_livecheck:)
+    return unless node.is_a?(Array)
+
+    if node[0] == :xstring_literal
+      add_error(rel_path, "disallowed shell backtick/%x execution on line #{node_line(node)}")
+      return
+    end
+
+    if node[0] == :method_add_block
+      call = node[1]
+      block = node[2]
+      info = call_name_and_args(call)
+      if info
+        cname, args, line = info
+        if cname == "cask"
+          tok = extract_string(args[0])
+          state[:tokens] << tok if tok
+          walk_cask(block, rel_path, state, vars: vars, in_livecheck: false)
+          return
+        elsif cname == "livecheck"
+          state[:has_livecheck] = true
+          walk_cask(block, rel_path, state, vars: vars, in_livecheck: true)
+          return
+        elsif DANGEROUS_CASK_STANZAS.include?(cname)
+          add_error(rel_path, "disallowed cask execution hook `#{cname}` on line #{line}")
+          return
+        end
+        inspect_cask_call(cname, args, line, rel_path, state, vars: vars, in_livecheck: in_livecheck)
+      end
+      walk_cask(block, rel_path, state, vars: vars, in_livecheck: in_livecheck)
+      return
+    end
+
+    info = call_name_and_args(node)
+    if info
+      cname, args, line = info
+      inspect_cask_call(cname, args, line, rel_path, state, vars: vars, in_livecheck: in_livecheck)
+    end
+
+    node.each do |child|
+      walk_cask(child, rel_path, state, vars: vars, in_livecheck: in_livecheck) if child.is_a?(Array)
+    end
+  end
+
+  def inspect_cask_call(cname, args, line, rel_path, state, vars:, in_livecheck:)
+    base_name = cname.split(".").last
+
+    if CASK_DANGEROUS_CALLS.include?(base_name) || cname.start_with?("Open3.") || cname == "IO.popen"
+      add_error(rel_path, "disallowed execution call `#{cname}` on line #{line}")
+    end
+
+    if DANGEROUS_CASK_STANZAS.include?(cname)
+      add_error(rel_path, "disallowed cask execution hook `#{cname}` on line #{line}")
+    end
+
+    # Check for sudo: true anywhere in cask DSL arguments
+    args.each do |arg|
+      extract_hash_pairs(arg).each do |k, v|
+        if k == "sudo" && v.is_a?(Array) && v[0] == :var_ref && v[1].is_a?(Array) && v[1][1] == "true"
+          add_error(rel_path, "disallowed `sudo: true` on line #{line}")
+        end
+      end
+    end
+
+    if in_livecheck
+      state[:livecheck_has_regex] = true if cname == "regex"
+      return
+    end
+
+    case cname
+    when "version"
+      sym = extract_symbol(args[0])
+      ver = extract_string(args[0])
+      if sym == "latest" || ver == "latest"
+        add_error(rel_path, "floating `version :latest` is disallowed on line #{line}")
+        state[:version] = nil
+      end
+    when "url"
+      url = extract_string(args[0], vars)
+      state[:urls] << { url: url, line: line }
+      check_url_policy(rel_path, "url", url, line)
+    when "homepage"
+      url = extract_string(args[0], vars)
+      state[:homepage] = url
+      check_url_policy(rel_path, "homepage", url, line)
+    when "name"
+      n = extract_string(args[0], vars)
+      state[:name_stanzas] << n if n && !n.strip.empty?
+    when "desc"
+      state[:desc] = extract_string(args[0], vars)
+    when "arch"
+      state[:has_arch_stanza] = true
+      args.each do |arg|
+        extract_hash_pairs(arg).each { |k, _v| state[:arch_keys] << k if k }
+      end
+    when "sha256"
+      if extract_symbol(args[0]) == "no_check"
+        add_error(rel_path, "`sha256 :no_check` is disallowed on line #{line}")
+        state[:sha256s] << { value: nil, line: line }
+      elsif args[0].is_a?(Array) && [:bare_assoc_hash, :hash].include?(args[0][0])
+        extract_hash_pairs(args[0]).each do |_k, v|
+          if extract_symbol(v) == "no_check"
+            add_error(rel_path, "`sha256 :no_check` is disallowed on line #{line}")
+            state[:sha256s] << { value: nil, line: line }
+          else
+            val = extract_string(v)
+            ok = check_sha256_value(rel_path, val, line)
+            state[:sha256s] << { value: (ok ? val : nil), line: line }
+          end
+        end
+      else
+        val = extract_string(args[0])
+        ok = check_sha256_value(rel_path, val, line)
+        state[:sha256s] << { value: (ok ? val : nil), line: line }
+      end
+    when "conflicts_with"
+      args.each do |arg|
+        extract_hash_pairs(arg).each do |k, _v|
+          if k == "formula"
+            add_error(rel_path, "`conflicts_with formula:` on line #{line} is invalid in Homebrew Cask DSL (CaskInvalidError)")
+          end
+        end
+      end
+    when "depends_on"
+      args.each do |arg|
+        state[:has_macos_dep] = true if extract_symbol(arg) == "macos"
+        extract_hash_pairs(arg).each do |k, _v|
+          state[:has_macos_dep] = true if k == "macos"
+        end
+      end
+    when "installer"
+      state[:artifacts] << "installer"
+      args.each do |arg|
+        extract_hash_pairs(arg).each do |k, _v|
+          if k == "script"
+            add_error(rel_path, "disallowed `installer script:` on line #{line}")
+          end
+        end
+      end
+    when "zap"
+      state[:zap_line] ||= line
+      args.each do |arg|
+        extract_hash_pairs(arg).each do |k, v|
+          next unless %w[trash delete rmdir].include?(k)
+
+          extract_array_strings(v, vars).each do |zpath|
+            if BROAD_ZAP_PATHS.include?(zpath) || zpath.match?(%r{\A(?:~/?(?:\*|Library/\*)|/\*)\z})
+              add_error(rel_path, "overly broad `zap #{k}:` path #{zpath.inspect} on line #{line}")
+            end
+          end
+        end
+      end
+    when "caveats"
+      state[:caveats_line] ||= line
+    when "binary"
+      state[:artifacts] << "binary"
+      bpath = extract_string(args[0], vars)
+      state[:binaries] << { path: bpath, line: line } if bpath
+    else
+      state[:artifacts] << cname if ALL_CASK_ARTIFACTS.include?(cname)
+    end
+  end
+
+  # ---- Cross-artifact validation ----
+
+  def validate_cross_artifacts(formula_records, cask_records)
+    formula_records.each do |name, fstate|
+      cstate = cask_records[name]
+      next unless cstate
+
+      f_urls = fstate[:urls].map { |u| u[:url] }.compact
+      c_urls = cstate[:urls].map { |u| u[:url] }.compact
+      shared_urls = f_urls & c_urls
+      next if shared_urls.empty?
+
+      f_shas = fstate[:sha256s].map { |s| s[:value] }.compact.uniq
+      c_shas = cstate[:sha256s].map { |s| s[:value] }.compact.uniq
+      if !f_shas.empty? && !c_shas.empty? && f_shas != c_shas
+        add_error(
+          "Formula/#{name}.rb & Casks/#{name}.rb",
+          "matching URL #{shared_urls.first.inspect} has mismatched sha256 values (#{f_shas.inspect} vs #{c_shas.inspect})"
+        )
+      end
+    end
+  end
+
+  # ---- GitHub Actions workflow validation ----
+
+  def validate_workflows
+    wf_dir = @root.join(".github", "workflows")
+    return unless wf_dir.directory?
+
+    Dir.glob(wf_dir.join("*.{yml,yaml}").to_s).sort.each do |file|
+      rel_path = rel(file)
+      begin
+        data = YAML.safe_load(File.read(file, encoding: "UTF-8"), permitted_classes: [Symbol], aliases: true)
+      rescue StandardError => e
+        add_error(rel_path, "invalid YAML: #{e.message}")
+        next
+      end
+
+      unless data.is_a?(Hash)
+        add_error(rel_path, "workflow must be a YAML mapping")
+        next
+      end
+
+      # YAML 1.1 parses unquoted `on:` as boolean `true`
+      triggers = data.key?("on") ? data["on"] : data[true]
+      if triggers.is_a?(Hash) && triggers.key?("pull_request_target")
+        add_error(rel_path, "disallowed `pull_request_target` trigger")
+      elsif triggers.is_a?(Array) && triggers.include?("pull_request_target")
+        add_error(rel_path, "disallowed `pull_request_target` trigger")
+      elsif triggers == "pull_request_target"
+        add_error(rel_path, "disallowed `pull_request_target` trigger")
+      end
+
+      perms = data["permissions"]
+      if perms.nil?
+        add_error(rel_path, "workflow must declare explicit top-level `permissions`")
+      elsif perms == "write-all"
+        add_error(rel_path, "workflow must not grant `permissions: write-all`")
+      elsif perms.is_a?(Hash)
+        perms.each do |scope, level|
+          if level.to_s == "write"
+            add_error(rel_path, "top-level permission `#{scope}: write` violates least-privilege read-only policy")
+          end
+        end
+      end
+
+      jobs = data["jobs"]
+      unless jobs.is_a?(Hash) && !jobs.empty?
+        add_error(rel_path, "workflow must define at least one job")
+        next
+      end
+
+      jobs.each do |job_id, job|
+        next unless job.is_a?(Hash)
+
+        timeout = job["timeout-minutes"]
+        unless timeout.is_a?(Integer) && timeout > 0
+          add_error(rel_path, "job `#{job_id}` must set a positive `timeout-minutes`")
+        end
+
+        steps = job["steps"]
+        next unless steps.is_a?(Array)
+
+        steps.each_with_index do |step, idx|
+          next unless step.is_a?(Hash)
+
+          uses = step["uses"]
+          if uses.is_a?(String) && !uses.start_with?("./", "docker://")
+            ref = uses.split("@", 2)[1]
+            unless ref && ref.match?(SHA40_RE)
+              add_error(rel_path, "job `#{job_id}` step #{idx + 1} (`#{uses}`) must pin action to a 40-char commit SHA")
+            end
+            if uses.start_with?("actions/checkout@")
+              with_cfg = step["with"]
+              unless with_cfg.is_a?(Hash) && with_cfg["persist-credentials"] == false
+                add_error(rel_path, "job `#{job_id}` step #{idx + 1} (`actions/checkout`) must set `persist-credentials: false`")
+              end
+            end
+          end
+
+          run_script = step["run"]
+          if run_script.is_a?(String) && run_script.match?(UNTRUSTED_GHA_EXPR_RE)
+            add_error(rel_path, "job `#{job_id}` step #{idx + 1} interpolates untrusted GitHub expression directly inside `run:`")
+          end
+        end
+      end
+    end
+  end
+
+  # ---- Obsolete tap reference guard ----
+
+  def validate_obsolete_tap_refs
+    targets = []
+    targets << @root.join("README.md") if @root.join("README.md").file?
+    %w[Formula Casks scripts].each do |dir|
+      d = @root.join(dir)
+      next unless d.directory?
+
+      Dir.glob(d.join("*").to_s).sort.each do |entry|
+        next unless File.file?(entry)
+        next if dir == "scripts" && File.basename(entry).start_with?("test-")
+        next if File.basename(entry) == "check-tap-security"
+
+        targets << Pathname(entry)
+      end
+    end
+
+    targets.each do |path|
+      content = File.read(path, encoding: "UTF-8")
+      content.each_line.with_index(1) do |line, lineno|
+        OBSOLETE_TAP_PATTERNS.each do |pat|
+          if line.match?(pat)
+            add_error(rel(path), "line #{lineno} contains obsolete tap reference matching #{pat.inspect}")
+          end
+        end
+      end
+    rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError
+      next
+    end
+  end
+
+  # ---- Offline secret scan ----
+
+  def validate_secrets
+    candidates = []
+    %w[README.md AGENTS.md].each do |f|
+      p = @root.join(f)
+      candidates << p if p.file?
+    end
+    %w[Formula Casks scripts .github].each do |dir|
+      d = @root.join(dir)
+      next unless d.directory?
+
+      Dir.glob(d.join("**", "*").to_s).sort.each do |entry|
+        candidates << Pathname(entry) if File.file?(entry)
+      end
+    end
+
+    candidates.each do |path|
+      raw = File.binread(path)
+      next if raw.include?("\x00")
+
+      content = raw.force_encoding("UTF-8")
+      next unless content.valid_encoding?
+
+      content.each_line.with_index(1) do |line, lineno|
+        SECRET_RULES.each do |label, regex|
+          if line.match?(regex)
+            add_error(rel(path), "line #{lineno} matches potential secret (#{label})")
+          end
+        end
+      end
+    end
+  end
+end
+
+root_override = nil
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: check-tap-security [--root <dir>] [--help]"
+  opts.on("--root DIR", "Validate tap repository at DIR") { |dir| root_override = dir }
+  opts.on("-h", "--help", "Show help") do
+    puts opts
+    exit 0
+  end
+end
+
+begin
+  parser.parse!(ARGV)
+rescue OptionParser::ParseError => e
+  warn "check-tap-security: #{e.message}"
+  exit 1
+end
+
+unless ARGV.empty?
+  warn "check-tap-security: unexpected arguments: #{ARGV.join(' ')}"
+  exit 1
+end
+
+root = if root_override
+  unless Dir.exist?(root_override)
+    warn "check-tap-security: root directory not found: #{root_override}"
+    exit 1
+  end
+  Pathname(root_override).realpath
+else
+  Pathname(__FILE__).realpath.dirname.parent
+end
+
+validator = TapSecurityValidator.new(root)
+if validator.validate!
+  puts "check-tap-security: all Formula, Cask, workflow, and secret policies passed."
+  exit 0
+else
+  validator.errors.each { |err| warn "check-tap-security: #{err}" }
+  exit 1
+end

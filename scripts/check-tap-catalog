@@ -4,10 +4,15 @@ set -euo pipefail
 export LC_ALL=C
 
 resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target
+  local source="${BASH_SOURCE[0]}" directory target hops=0
   while [[ -L "$source" ]]; do
-    directory="$(cd -P "$(dirname "$source")" && pwd)"
-    target="$(readlink "$source")"
+    hops=$((hops + 1))
+    if ((hops > 40)); then
+      printf 'check-tap-catalog: symlink loop while resolving %s\n' "${BASH_SOURCE[0]}" >&2
+      return 1
+    fi
+    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
+    target="$(readlink -- "$source")"
     if [[ "$target" == /* ]]; then
       source="$target"
     else
@@ -17,40 +22,146 @@ resolve_script_path() {
   printf '%s\n' "$source"
 }
 
-script_path="$(resolve_script_path)"
-root="$(cd -P "$(dirname "$script_path")/.." && pwd)"
+usage() {
+  cat <<'EOF'
+Usage: check-tap-catalog [--root <dir>] [--help]
+EOF
+}
+
+root=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --root)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        printf 'check-tap-catalog: --root requires a directory argument\n' >&2
+        exit 1
+      fi
+      root="$2"
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'check-tap-catalog: unknown argument: %s\n' "$1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "$root" ]]; then
+  script_path="$(resolve_script_path)"
+  root="$(CDPATH='' cd -P -- "$(dirname -- "$script_path")/.." >/dev/null && pwd)"
+else
+  if [[ ! -d "$root" ]]; then
+    printf 'check-tap-catalog: root directory not found: %s\n' "$root" >&2
+    exit 1
+  fi
+  root="$(CDPATH='' cd -P -- "$root" >/dev/null && pwd)"
+fi
+
 readme="$root/README.md"
 
 if [[ ! -f "$readme" ]]; then
-  echo "check-tap-catalog: missing README.md" >&2
+  printf 'check-tap-catalog: missing README.md\n' >&2
   exit 1
 fi
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+tmp="$(CDPATH='' cd -P -- "$tmp" >/dev/null && pwd)"
+cleanup() {
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 mismatch=0
 
+if [[ ! -d "$root/scripts" ]] \
+  || ! find "$root/scripts/" -maxdepth 1 -type f -print0 >"$tmp/scripts"; then
+  printf 'check-tap-catalog: cannot enumerate scripts/\n' >&2
+  exit 1
+fi
+
 while IFS= read -r -d '' script; do
-  if IFS= read -r first_line <"$script" \
-    && [[ "$first_line" == '#!'* ]] \
-    && [[ ! -x "$script" ]]; then
-    echo "check-tap-catalog: shebang script is not executable: ${script#"$root/"}" >&2
+  if [[ ! -r "$script" ]]; then
+    printf 'check-tap-catalog: script is not readable: %s\n' "${script#"$root/"}" >&2
     mismatch=1
+    continue
   fi
-done < <(find "$root/scripts" -maxdepth 1 -type f -print0)
+  first_line=""
+  if IFS= read -r first_line <"$script" || [[ -n "$first_line" ]]; then
+    if [[ "$first_line" == '#!'* ]] && [[ ! -x "$script" ]]; then
+      printf 'check-tap-catalog: shebang script is not executable: %s\n' "${script#"$root/"}" >&2
+      mismatch=1
+    fi
+  fi
+done <"$tmp/scripts"
 
 formula_class_for() {
   local name="$1" part first result=""
   local parts
+  if [[ "$name" == *$'\n'* || ! "$name" =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]]; then
+    return 1
+  fi
   IFS='-' read -r -a parts <<<"$name"
   for part in "${parts[@]}"; do
-    if [[ ! "$part" =~ ^[a-z0-9]+$ ]]; then
-      return 1
-    fi
     first="$(printf '%s' "${part:0:1}" | tr '[:lower:]' '[:upper:]')"
     result+="$first${part:1}"
   done
   printf '%s\n' "$result"
+}
+
+is_valid_cask_name() {
+  local name="$1"
+  [[ "$name" != *$'\n'* && "$name" =~ ^[a-z0-9]+([-@][a-z0-9]+)*$ ]]
+}
+
+extract_formula_declarations() {
+  awk '
+    {
+      sub(/\r$/, "")
+      if (in_block_comment) {
+        if ($0 ~ /^=end([[:space:]]|$)/) in_block_comment = 0
+        next
+      }
+      if ($0 ~ /^=begin([[:space:]]|$)/) {
+        in_block_comment = 1
+        next
+      }
+      if ($0 ~ /^[[:space:]]*class[[:space:]]+[A-Za-z][A-Za-z0-9_]*[[:space:]]*<[[:space:]]*(::)?Formula[[:space:]]*(#.*)?$/) {
+        line = $0
+        sub(/^[[:space:]]*class[[:space:]]+/, "", line)
+        sub(/[[:space:]]*<.*/, "", line)
+        print line
+      }
+    }
+  ' "$1"
+}
+
+extract_cask_declarations() {
+  awk '
+    {
+      sub(/\r$/, "")
+      if (in_block_comment) {
+        if ($0 ~ /^=end([[:space:]]|$)/) in_block_comment = 0
+        next
+      }
+      if ($0 ~ /^=begin([[:space:]]|$)/) {
+        in_block_comment = 1
+        next
+      }
+      if ($0 ~ /^[[:space:]]*cask[[:space:]]+"[^"]+"[[:space:]]+do[[:space:]]*(#.*)?$/ ||
+          $0 ~ /^[[:space:]]*cask[[:space:]]+\x27[^\x27]+\x27[[:space:]]+do[[:space:]]*(#.*)?$/) {
+        line = $0
+        sub(/^[[:space:]]*cask[[:space:]]+["\x27]/, "", line)
+        sub(/["\x27][[:space:]]+do[[:space:]]*(#.*)?$/, "", line)
+        print line
+      }
+    }
+  ' "$1"
 }
 
 for kind in formula cask; do
@@ -66,8 +177,8 @@ for kind in formula cask; do
 
   # Capture find directly so missing directories and partial failures are fatal.
   if [[ ! -d "$root/$directory" ]] \
-    || ! find "$root/$directory" -maxdepth 1 -type f -name '*.rb' -print0 >"$tmp/entries"; then
-    echo "check-tap-catalog: cannot enumerate $directory/" >&2
+    || ! find "$root/$directory/" -maxdepth 1 -type f -name '*.rb' -print0 >"$tmp/entries"; then
+    printf 'check-tap-catalog: cannot enumerate %s/\n' "$directory" >&2
     exit 1
   fi
   : >"$tmp/actual.raw"
@@ -76,85 +187,177 @@ for kind in formula cask; do
     name="${name%.rb}"
     if [[ "$kind" == formula ]]; then
       expected="$(formula_class_for "$name")" || {
-        echo "check-tap-catalog: unsupported formula filename: $name.rb" >&2
+        printf 'check-tap-catalog: unsupported formula filename: %s.rb\n' "$name" >&2
         mismatch=1
         continue
       }
-      declarations="$(
-        sed -nE 's/^[[:space:]]*class[[:space:]]+([A-Za-z][A-Za-z0-9_]*)[[:space:]]*<[[:space:]]*Formula([[:space:]]*#.*)?$/\1/p' "$entry"
-      )"
+      declarations="$(extract_formula_declarations "$entry")"
     else
+      if ! is_valid_cask_name "$name"; then
+        printf 'check-tap-catalog: unsupported cask filename: %s.rb\n' "$name" >&2
+        mismatch=1
+        continue
+      fi
       expected="$name"
-      declarations="$(
-        sed -nE 's/^[[:space:]]*cask[[:space:]]+"([^"]+)"[[:space:]]+do([[:space:]]*#.*)?$/\1/p' "$entry"
-      )"
+      declarations="$(extract_cask_declarations "$entry")"
     fi
-    declaration_count="$(printf '%s\n' "$declarations" | awk 'NF { count++ } END { print count + 0 }')"
-    declaration="$(printf '%s\n' "$declarations" | awk 'NF { print; exit }')"
+    if [[ -z "$declarations" ]]; then
+      declaration_count=0
+      declaration=""
+    else
+      declaration_count="$(printf '%s\n' "$declarations" | awk '{ count++ } END { print count + 0 }')"
+      declaration="$(printf '%s\n' "$declarations" | awk 'NR == 1 { print; exit }')"
+    fi
     if [[ "$declaration_count" -ne 1 || "$declaration" != "$expected" ]]; then
-      echo "check-tap-catalog: $directory/$name.rb must declare exactly $expected" >&2
+      printf 'check-tap-catalog: %s/%s.rb must declare exactly %s\n' "$directory" "$name" "$expected" >&2
       mismatch=1
     fi
     printf '%s%s\n' "$prefix" "$name" >>"$tmp/actual.raw"
   done <"$tmp/entries"
-  sort -u "$tmp/actual.raw" >"$tmp/actual"
+  sort -u -- "$tmp/actual.raw" >"$tmp/actual"
 
-  # Only the leading code token of a list item in this section is a listing.
+  # Parse CommonMark headings, fences (0-3 spaces), HTML comments, and top-level list items.
   awk -v heading="## $section" -v prefix="$prefix" '
-    function fence_run(line,    trimmed, character, count) {
-      trimmed = line
-      sub(/^[[:space:]]*/, "", trimmed)
+    function leading_spaces(line,    n) {
+      n = 0
+      while (substr(line, n + 1, 1) == " ") n++
+      return n
+    }
+    function fence_run(trimmed,    character, count) {
       character = substr(trimmed, 1, 1)
       if (character != "`" && character != "~") return 0
       count = 1
       while (substr(trimmed, count + 1, 1) == character) count++
       return count
     }
+    function heading_hashes(trimmed,    count) {
+      count = 0
+      while (substr(trimmed, count + 1, 1) == "#") count++
+      return count
+    }
     {
-      trimmed = $0
-      sub(/^[[:space:]]*/, "", trimmed)
-      run = fence_run($0)
-      character = substr(trimmed, 1, 1)
-      if (fence_length == 0 && run >= 3) {
-        fence_character = character
-        fence_length = run
+      line = $0
+      sub(/\r$/, "", line)
+      indent = leading_spaces(line)
+      first_nonspace = substr(line, indent + 1, 1)
+      can_be_fence = (indent <= 3 && first_nonspace != "\t")
+      if (can_be_fence) {
+        trimmed = substr(line, indent + 1)
+        run = fence_run(trimmed)
+        character = substr(trimmed, 1, 1)
+        remainder = substr(trimmed, run + 1)
+        if (fence_length == 0 && run >= 3) {
+          if (character == "~" || index(remainder, "`") == 0) {
+            fence_character = character
+            fence_length = run
+            next
+          }
+        } else if (fence_length != 0) {
+          if (character == fence_character && run >= fence_length && remainder ~ /^[[:space:]]*$/) {
+            fence_character = ""
+            fence_length = 0
+          }
+          next
+        }
+      } else if (fence_length != 0) {
         next
       }
-      if (fence_length != 0) {
-        remainder = substr(trimmed, run + 1)
-        if (character == fence_character && run >= fence_length && remainder ~ /^[[:space:]]*$/) {
-          fence_character = ""
-          fence_length = 0
+
+      # Strip HTML comments outside code fences.
+      while (in_html_comment) {
+        close_idx = index(line, "-->")
+        if (close_idx == 0) {
+          next
+        }
+        line = substr(line, close_idx + 3)
+        in_html_comment = 0
+      }
+      while ((open_idx = index(line, "<!--")) > 0) {
+        after_open = substr(line, open_idx + 4)
+        close_idx = index(after_open, "-->")
+        if (close_idx == 0) {
+          line = substr(line, 1, open_idx - 1)
+          in_html_comment = 1
+          break
+        }
+        line = substr(line, 1, open_idx - 1) substr(after_open, close_idx + 3)
+      }
+
+      indent = leading_spaces(line)
+      first_nonspace = substr(line, indent + 1, 1)
+      if (indent > 3 || first_nonspace == "\t") {
+        next
+      }
+      trimmed = substr(line, indent + 1)
+
+      hcount = heading_hashes(trimmed)
+      if (hcount >= 1 && hcount <= 6 && substr(trimmed, hcount + 1, 1) ~ /[ \t]/) {
+        title = substr(trimmed, hcount + 1)
+        sub(/^[ \t]+/, "", title)
+        sub(/[ \t]+#+[ \t]*$/, "", title)
+        sub(/[ \t]+$/, "", title)
+        section = substr(trimmed, 1, hcount) " " title
+        if (section == heading) {
+          heading_count++
         }
         next
       }
+
+      if (section == heading && trimmed ~ /^[-*+][ \t]+/) {
+        body = trimmed
+        sub(/^[-*+][ \t]+/, "", body)
+        if (substr(body, 1, 1) == "`" && substr(body, 2, 1) != "`") {
+          rest = substr(body, 2)
+          close_pos = index(rest, "`")
+          if (close_pos > 1) {
+            token = substr(rest, 1, close_pos - 1)
+            if (index(token, prefix) == 1) {
+              name = substr(token, length(prefix) + 1)
+              if (name ~ /^[[:alnum:]@+_.-]+$/) {
+                print "ENTRY\t" token
+                next
+              }
+            }
+          }
+        }
+        print "INVALID\t" trimmed
+      }
     }
-    /^##?[[:space:]]/ {
-      section = $0
-      sub(/[[:space:]]+$/, "", section)
+    END {
+      if (heading_count > 1) {
+        print "DUPLICATE_HEADING\t" heading
+      }
     }
-    section == heading && /^[[:space:]]*[-*+][[:space:]]+`/ {
-      split($0, parts, "`")
-      token = parts[2]
-      if (index(token, prefix) != 1) next
-      name = substr(token, length(prefix) + 1)
-      if (name ~ /^[[:alnum:]@+_.-]+$/) print token
-    }
-  ' "$readme" >"$tmp/listed.raw"
-  sort "$tmp/listed.raw" >"$tmp/listed.sorted"
-  uniq -d "$tmp/listed.sorted" >"$tmp/duplicates"
-  sort -u "$tmp/listed.sorted" >"$tmp/listed"
+  ' "$readme" >"$tmp/parsed"
+
+  awk -F '\t' '$1 == "ENTRY" { print $2 }' "$tmp/parsed" >"$tmp/listed.raw"
+  awk -F '\t' '$1 == "INVALID" { print substr($0, 9) }' "$tmp/parsed" >"$tmp/invalid"
+  awk -F '\t' '$1 == "DUPLICATE_HEADING" { print $2 }' "$tmp/parsed" >"$tmp/dup_headings"
+
+  while IFS= read -r dup_heading; do
+    printf 'check-tap-catalog: README duplicate section heading: %s\n' "$dup_heading" >&2
+    mismatch=1
+  done <"$tmp/dup_headings"
+
+  while IFS= read -r bad_entry; do
+    printf 'check-tap-catalog: README %s invalid %s entry: %s\n' "$section" "$kind" "$bad_entry" >&2
+    mismatch=1
+  done <"$tmp/invalid"
+
+  sort -- "$tmp/listed.raw" >"$tmp/listed.sorted"
+  uniq -d -- "$tmp/listed.sorted" >"$tmp/duplicates"
+  sort -u -- "$tmp/listed.sorted" >"$tmp/listed"
 
   while IFS= read -r token; do
-    echo "check-tap-catalog: README $section duplicate $kind: $token" >&2
+    printf 'check-tap-catalog: README %s duplicate %s: %s\n' "$section" "$kind" "$token" >&2
     mismatch=1
   done <"$tmp/duplicates"
 
-  comm -23 "$tmp/actual" "$tmp/listed" >"$tmp/missing"
-  comm -13 "$tmp/actual" "$tmp/listed" >"$tmp/stale"
+  comm -23 -- "$tmp/actual" "$tmp/listed" >"$tmp/missing"
+  comm -13 -- "$tmp/actual" "$tmp/listed" >"$tmp/stale"
   for problem in missing stale; do
     while IFS= read -r token; do
-      echo "check-tap-catalog: README $section $problem $kind: $token" >&2
+      printf 'check-tap-catalog: README %s %s %s: %s\n' "$section" "$problem" "$kind" "$token" >&2
       mismatch=1
     done <"$tmp/$problem"
   done
@@ -164,4 +367,4 @@ if [[ "$mismatch" -ne 0 ]]; then
   exit 1
 fi
 
-echo "check-tap-catalog: README Included lists exactly match Formula/ and Casks/."
+printf '%s\n' "check-tap-catalog: README Included lists exactly match Formula/ and Casks/."

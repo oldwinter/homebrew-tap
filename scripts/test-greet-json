@@ -1,67 +1,145 @@
 #!/usr/bin/env bash
-# Round-trip scripts/oldwinter-greet --json output through a stdlib JSON parser.
+# Contract and JSON round-trip tests for scripts/oldwinter-greet (including Bash 3.2 parity when available).
 set -euo pipefail
 
 resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target
+  local source="${BASH_SOURCE[0]}" directory target hops=0
   while [[ -L "$source" ]]; do
-    directory="$(cd -P "$(dirname "$source")" && pwd)"
-    target="$(readlink "$source")"
-    [[ "$target" == /* ]] && source="$target" || source="$directory/$target"
+    hops=$((hops + 1))
+    if ((hops > 40)); then
+      printf 'test-greet-json: symlink loop\n' >&2
+      return 1
+    fi
+    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
+    target="$(readlink -- "$source")"
+    if [[ "$target" == /* ]]; then
+      source="$target"
+    else
+      source="$directory/$target"
+    fi
   done
   printf '%s\n' "$source"
 }
-root="$(cd -P "$(dirname "$(resolve_script_path)")/.." && pwd)"
+
+root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
 greet="$root/scripts/oldwinter-greet"
 
 fail() {
-  echo "test-greet-json: $1" >&2
+  printf 'test-greet-json: %s\n' "$1" >&2
   exit 1
 }
 
 command -v python3 >/dev/null 2>&1 || fail "python3 is required to parse JSON"
 
-[[ "$("$greet" world)" == "Hi, world!" ]] || fail "plain greeting should stay unchanged"
-[[ "$("$greet" --version)" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--version should print a version"
+run_suite_with_runner() {
+  local runner_label="$1"
+  shift
+  # "$@" is either empty (direct invocation) or a bash binary path (e.g. /bin/bash).
+  local -a cmd=("$greet")
+  if [[ $# -gt 0 ]]; then
+    cmd=("$1" "$greet")
+  fi
 
-GREET="$greet" python3 - <<'PY'
+  [[ "$("${cmd[@]}")" == "Hi, friend!" ]] || fail "[$runner_label] default greeting changed"
+  [[ "$("${cmd[@]}" "")" == "Hi, friend!" ]] || fail "[$runner_label] empty string arg should fall back to friend"
+  [[ "$("${cmd[@]}" world)" == "Hi, world!" ]] || fail "[$runner_label] plain greeting changed"
+  [[ "$("${cmd[@]}" Ada Lovelace)" == "Hi, Ada Lovelace!" ]] || fail "[$runner_label] multi-word greeting changed"
+  [[ "$("${cmd[@]}" --)" == "Hi, friend!" ]] || fail "[$runner_label] plain -- changed"
+  [[ "$("${cmd[@]}" -- -Ada)" == "Hi, -Ada!" ]] || fail "[$runner_label] plain -- -Ada changed"
+  [[ "$("${cmd[@]}" --version)" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "[$runner_label] --version should print semver"
+  [[ "$("${cmd[@]}" -v)" == "$("${cmd[@]}" --version)" ]] || fail "[$runner_label] -v must match --version"
+
+  local help_out
+  help_out="$("${cmd[@]}" --help)"
+  [[ "$help_out" == *"oldwinter-greet"* && "$help_out" == *"--json"* ]] \
+    || fail "[$runner_label] --help output missing expected usage"
+  [[ "$("${cmd[@]}" -h)" == "$help_out" ]] || fail "[$runner_label] -h must match --help"
+
+  # BASHOPTS=xpg_echo must not interpret escapes or truncate at \c.
+  local xpg_out
+  xpg_out="$(env BASHOPTS=xpg_echo "${cmd[@]}" 'C:\temp\cEND')"
+  [[ "$xpg_out" == 'Hi, C:\temp\cEND!' ]] \
+    || fail "[$runner_label] xpg_echo corrupted plain output: [$xpg_out]"
+
+  GREET="$greet" RUNNER="${1:-}" RUNNER_LABEL="$runner_label" python3 - <<'PY'
 import json
 import os
 import subprocess
 import sys
 
 greet = os.environ["GREET"]
+runner = os.environ["RUNNER"]
+label = os.environ["RUNNER_LABEL"]
+prefix = [runner, greet] if runner else [greet]
+
 version = subprocess.run(
-    [greet, "--version"], capture_output=True, text=True, check=True
+    [*prefix, "--version"], capture_output=True, text=True, check=True
 ).stdout.strip()
 
 cases = [
     ([], "Hi, friend!"),
+    ([""], "Hi, friend!"),
     (["--"], "Hi, friend!"),
     (["--", "-Ada"], "Hi, -Ada!"),
     (["Ada \"Lovelace\""], 'Hi, Ada "Lovelace"!'),
+    (["O'Connor"], "Hi, O'Connor!"),
     ([r"C:\temp"], r"Hi, C:\temp!"),
     (["line1\nline2"], "Hi, line1\nline2!"),
     (["col1\tcol2\bback\ffeed\rret"], "Hi, col1\tcol2\bback\ffeed\rret!"),
+    # Exercise fallback C0 control character \u00xx escaping branch (0x01..0x1f).
+    (["ctrl\x01\x07\x0b\x1b\x1fend"], "Hi, ctrl\x01\x07\x0b\x1b\x1fend!"),
     (["Renée 林"], "Hi, Renée 林!"),
     (["Ada", "Lovelace"], "Hi, Ada Lovelace!"),
+    (['a","injected":true,"x":"b'], 'Hi, a","injected":true,"x":"b!'),
 ]
 
 for args, expected in cases:
-    proc = subprocess.run([greet, "--json", *args], capture_output=True, text=True)
+    proc = subprocess.run([*prefix, "--json", *args], capture_output=True, text=True)
     if proc.returncode != 0:
-        sys.exit(f"test-greet-json: --json {args!r} exited {proc.returncode}")
+        sys.exit(f"test-greet-json [{label}]: --json {args!r} exited {proc.returncode}: {proc.stderr!r}")
+    if proc.stderr != "":
+        sys.exit(f"test-greet-json [{label}]: --json {args!r} wrote unexpected stderr: {proc.stderr!r}")
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        sys.exit(f"test-greet-json: --json {args!r} is invalid JSON: {exc}: {proc.stdout!r}")
-    if data.get("message") != expected:
+        sys.exit(f"test-greet-json [{label}]: --json {args!r} is invalid JSON: {exc}: {proc.stdout!r}")
+    if set(data.keys()) != {"tool", "version", "message"}:
+        sys.exit(f"test-greet-json [{label}]: --json {args!r} unexpected keys: {sorted(data.keys())!r}")
+    if data["message"] != expected:
         sys.exit(
-            f"test-greet-json: --json {args!r} decoded to {data.get('message')!r},"
+            f"test-greet-json [{label}]: --json {args!r} decoded to {data['message']!r},"
             f" expected {expected!r}"
         )
-    if data.get("tool") != "oldwinter-greet" or data.get("version") != version:
-        sys.exit(f"test-greet-json: --json {args!r} changed the envelope keys: {data!r}")
+    if data["tool"] != "oldwinter-greet" or data["version"] != version:
+        sys.exit(f"test-greet-json [{label}]: --json {args!r} changed envelope values: {data!r}")
 
-print("test-greet-json: ok")
+bad_invocations = [
+    ["--bogus"],
+    ["--json", "--bogus"],
+    ["--version", "extra"],
+    ["-v", "extra"],
+    ["--help", "extra"],
+    ["-h", "extra"],
+    ["--json", "--version"],
+    ["--json", "-v"],
+    ["--json", "--help"],
+    ["--json", "-h"],
+]
+
+for args in bad_invocations:
+    proc = subprocess.run([*prefix, *args], capture_output=True, text=True)
+    if proc.returncode != 1:
+        sys.exit(f"test-greet-json [{label}]: {args!r} should exit 1, got {proc.returncode}")
+    if proc.stdout != "":
+        sys.exit(f"test-greet-json [{label}]: {args!r} should write empty stdout, got {proc.stdout!r}")
+    if not proc.stderr.strip():
+        sys.exit(f"test-greet-json [{label}]: {args!r} should write error diagnostic to stderr")
 PY
+}
+
+run_suite_with_runner "default"
+if [[ -x /bin/bash ]]; then
+  run_suite_with_runner "/bin/bash" /bin/bash
+fi
+
+printf '%s\n' "test-greet-json: ok"

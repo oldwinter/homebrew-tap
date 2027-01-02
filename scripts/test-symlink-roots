@@ -1,25 +1,101 @@
 #!/usr/bin/env bash
+# Verify scripts resolve the repository root through absolute, relative, multi-hop, and dash-prefixed symlinks
+# without creating any temporary files inside the repository working tree.
 set -euo pipefail
 
 resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target
+  local source="${BASH_SOURCE[0]}" directory target hops=0
   while [[ -L "$source" ]]; do
-    directory="$(cd -P "$(dirname "$source")" && pwd)"
-    target="$(readlink "$source")"
-    [[ "$target" == /* ]] && source="$target" || source="$directory/$target"
+    hops=$((hops + 1))
+    if ((hops > 40)); then
+      printf 'test-symlink-roots: symlink loop\n' >&2
+      return 1
+    fi
+    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
+    target="$(readlink -- "$source")"
+    if [[ "$target" == /* ]]; then
+      source="$target"
+    else
+      source="$directory/$target"
+    fi
   done
   printf '%s\n' "$source"
 }
-root="$(cd -P "$(dirname "$(resolve_script_path)")/.." && pwd)"
-tmp="$(mktemp -d)"
-relative_tmp="$(mktemp -d "$root/.symlink-test.XXXXXX")"
-trap 'rm -rf "$tmp" "$relative_tmp"' EXIT
 
-for name in check-tap-catalog test-greet-conflicts test-greet-json test-hello-cli test-nekong-caveats; do
-  ln -s "$root/scripts/$name" "$tmp/$name"
-  "$tmp/$name" >/dev/null
-  ln -s "../scripts/$name" "$relative_tmp/$name"
-  "$relative_tmp/$name" >/dev/null
+root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
+tmp="$(mktemp -d)"
+tmp="$(CDPATH='' cd -P -- "$tmp" >/dev/null && pwd)"
+trap 'rm -rf -- "$tmp"' EXIT
+
+mkdir -p "$tmp/abs" "$tmp/rel" "$tmp/hop" "$tmp/with space"
+ln -s "$root" "$tmp/repo"
+
+shopt -s nullglob
+for script in "$root"/scripts/check-* "$root"/scripts/test-*; do
+  [[ -f "$script" ]] || continue
+  name="$(basename -- "$script")"
+  case "$name" in
+    test-all|test-symlink-roots)
+      continue
+      ;;
+  esac
+
+  # Absolute symlink
+  ln -s "$script" "$tmp/abs/$name"
+  "$tmp/abs/$name" >/dev/null
+
+  # Relative multi-hop symlink (strictly inside $tmp, never touching $root)
+  ln -s "../repo/scripts/$name" "$tmp/rel/$name"
+  "$tmp/rel/$name" >/dev/null
+
+  # Run heavier fixture suites once per abs/rel; exercise chained-space and dash-prefix on fast scripts + validators.
+  case "$name" in
+    test-check-tap-catalog|test-check-tap-security)
+      continue
+      ;;
+  esac
+
+  # Chained symlink inside directory with spaces
+  ln -s "../rel/$name" "$tmp/with space/$name"
+  "$tmp/with space/$name" >/dev/null
+
+  # Dash-prefixed symlink invoked by relative path
+  ln -s "$script" "$tmp/hop/-$name"
+  (CDPATH='' cd -- "$tmp/hop" && "./-$name" >/dev/null)
 done
 
-echo "test-symlink-roots: ok"
+# Verify test-all itself resolves its root through a symlink using an isolated fixture repo.
+fixture="$tmp/fixture-all"
+mkdir -p "$fixture/Formula" "$fixture/Casks" "$fixture/scripts"
+cp "$root/scripts/test-all" "$fixture/scripts/test-all"
+cp "$root/scripts/check-tap-catalog" "$fixture/scripts/check-tap-catalog"
+cp "$root/scripts/check-tap-security" "$fixture/scripts/check-tap-security"
+chmod +x "$fixture/scripts/test-all" "$fixture/scripts/check-tap-catalog" "$fixture/scripts/check-tap-security"
+cat >"$fixture/README.md" <<'EOF'
+# Mini
+
+## Included Formulae
+
+- `oldwinter/tap/mini`: mini CLI
+
+## Included Casks
+EOF
+cat >"$fixture/Formula/mini.rb" <<'EOF'
+class Mini < Formula
+  desc "Mini CLI"
+  homepage "https://example.com/mini"
+  head "https://example.com/mini.git", branch: "main"
+
+  def install
+    bin.install "mini"
+  end
+
+  test do
+    system bin/"mini"
+  end
+end
+EOF
+ln -s "$fixture/scripts/test-all" "$tmp/abs/test-all-fixture"
+"$tmp/abs/test-all-fixture" >/dev/null
+
+printf '%s\n' "test-symlink-roots: ok"
