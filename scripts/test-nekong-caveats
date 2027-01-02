@@ -2,84 +2,36 @@
 # Lock the post-install next step inside the Nekong cask caveats block.
 set -euo pipefail
 
-resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target hops=0
-  while [[ -L "$source" ]]; do
-    hops=$((hops + 1))
-    if ((hops > 40)); then
-      printf 'test-nekong-caveats: symlink loop\n' >&2
-      return 1
-    fi
-    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
-    target="$(readlink -- "$source")"
-    if [[ "$target" == /* ]]; then
-      source="$target"
-    else
-      source="$directory/$target"
-    fi
-  done
-  printf '%s\n' "$source"
-}
+_s="${BASH_SOURCE[0]}"; _h=0
+while [[ -L "$_s" ]]; do
+  ((++_h > 40)) && { printf '%s: symlink loop\n' "${0##*/}" >&2; exit 1; }
+  _d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+  _t="$(readlink -- "$_s")"
+  if [[ "$_t" == /* ]]; then _s="$_t"; else _s="$_d/$_t"; fi
+done
+_d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+# shellcheck source=lib/test-helpers.sh
+source "$_d/lib/test-helpers.sh"
+unset _s _h _d _t
 
-root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
+tap_test_init "test-nekong-caveats"
+tap_make_tmpdir
 
-fail() {
-  printf 'test-nekong-caveats: %s\n' "$1" >&2
-  exit 1
-}
+checker="$root/scripts/lib/check-caveats.rb"
 
 has_post_install_next_step() {
-  ruby -r ripper - "$1" <<'RB'
-path = ARGV[0]
-source = File.read(path, encoding: "UTF-8")
-sexp = Ripper.sexp(source)
-exit 1 if sexp.nil?
-
-def extract_string(node)
-  return nil unless node.is_a?(Array)
-  case node[0]
-  when :string_literal
-    extract_string(node[1])
-  when :string_content
-    node[1..].map { |c| c.is_a?(Array) && c[0] == :@tstring_content ? c[1] : "" }.join
-  when :@tstring_content
-    node[1]
-  end
-end
-
-def find_cask_caveats(node, out = [])
-  return out unless node.is_a?(Array)
-  if node[0] == :command && node[1].is_a?(Array) && node[1][1] == "caveats"
-    args = node[2]
-    if args.is_a?(Array) && args[0] == :args_add_block && args[1].is_a?(Array)
-      args[1].each do |a|
-        s = extract_string(a)
-        out << s if s
-      end
-    end
-  end
-  node.each { |c| find_cask_caveats(c, out) if c.is_a?(Array) }
-  out
-end
-
-text = find_cask_caveats(sexp).join("\n")
-ok = text.include?("open -a Nekong") &&
-     text.include?("Language") &&
-     text.include?("Provider") &&
-     text.include?("First workspace") &&
-     text.include?("Privacy & Security") &&
-     text.include?("Open Anyway") &&
-     text.include?("Control-click Nekong.app and choose Open")
-exit(ok ? 0 : 1)
-RB
+  ruby "$checker" --mode cask --file "$1" \
+    --require "open -a Nekong" \
+    --require "Language" \
+    --require "Provider" \
+    --require "First workspace" \
+    --require "Privacy & Security" \
+    --require "Open Anyway" \
+    --require "Control-click Nekong.app and choose Open"
 }
 
 has_post_install_next_step "$root/Casks/nekong.rb" \
   || fail "live Nekong cask must print open -a Nekong, first-launch steps, and macOS Gatekeeper guidance inside caveats"
-
-tmp="$(mktemp -d)"
-tmp="$(CDPATH='' cd -P -- "$tmp" >/dev/null && pwd)"
-trap 'rm -rf -- "$tmp"' EXIT
 
 cat >"$tmp/nekong-missing.rb" <<'EOF'
 cask "nekong" do

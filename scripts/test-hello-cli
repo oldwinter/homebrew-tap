@@ -2,42 +2,30 @@
 # Contract tests for scripts/oldwinter-hello (including /bin/bash parity when available).
 set -euo pipefail
 
-resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target hops=0
-  while [[ -L "$source" ]]; do
-    hops=$((hops + 1))
-    if ((hops > 40)); then
-      printf 'test-hello-cli: symlink loop\n' >&2
-      return 1
-    fi
-    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
-    target="$(readlink -- "$source")"
-    if [[ "$target" == /* ]]; then
-      source="$target"
-    else
-      source="$directory/$target"
-    fi
-  done
-  printf '%s\n' "$source"
-}
+_s="${BASH_SOURCE[0]}"; _h=0
+while [[ -L "$_s" ]]; do
+  ((++_h > 40)) && { printf '%s: symlink loop\n' "${0##*/}" >&2; exit 1; }
+  _d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+  _t="$(readlink -- "$_s")"
+  if [[ "$_t" == /* ]]; then _s="$_t"; else _s="$_d/$_t"; fi
+done
+_d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+# shellcheck source=lib/test-helpers.sh
+source "$_d/lib/test-helpers.sh"
+unset _s _h _d _t
 
-root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
+tap_test_init "test-hello-cli"
+tap_make_tmpdir
+
 hello="$root/scripts/oldwinter-hello"
-tmp="$(mktemp -d)"
-tmp="$(CDPATH='' cd -P -- "$tmp" >/dev/null && pwd)"
-trap 'rm -rf -- "$tmp"' EXIT
-
-fail() {
-  printf 'test-hello-cli: %s\n' "$1" >&2
-  exit 1
-}
 
 run_suite_with_runner() {
   local label="$1"
   shift
+  local runner="${1:-}"
   local -a cmd=("$hello")
-  if [[ $# -gt 0 ]]; then
-    cmd=("$1" "$hello")
+  if [[ -n "$runner" ]]; then
+    cmd=("$runner" "$hello")
   fi
 
   [[ "$("${cmd[@]}")" == "Hello from oldwinter Homebrew tap!" ]] \
@@ -48,6 +36,8 @@ run_suite_with_runner() {
     || fail "[$label] bare -- should use default greeting"
   [[ "$("${cmd[@]}" -- -Ada)" == "Hello, -Ada!" ]] \
     || fail "[$label] -- must protect dash-prefixed names"
+  [[ "$("${cmd[@]}" -- --version)" == "Hello, --version!" ]] \
+    || fail "[$label] -- must protect known flags"
   [[ "$("${cmd[@]}" --version)" == "0.1.0" ]] \
     || fail "[$label] --version changed"
   [[ "$("${cmd[@]}" -v)" == "0.1.0" ]] \
@@ -64,32 +54,18 @@ run_suite_with_runner() {
     || fail "[$label] -h must match --help"
 
   local xpg_out
-  xpg_out="$(env BASHOPTS=xpg_echo "${cmd[@]}" 'C:\temp\cEND')"
+  xpg_out="$(tap_run_xpg_echo "$runner" "$hello" 'C:\temp\cEND')"
   [[ "$xpg_out" == 'Hello, C:\temp\cEND!' ]] \
     || fail "[$label] xpg_echo corrupted output: [$xpg_out]"
 
-  local args rc
+  local args
+  local -a words
   for args in '--bogus' '--version extra' '-v extra' '--help extra' '-h extra'; do
     read -r -a words <<<"$args"
-    set +e
-    "${cmd[@]}" "${words[@]}" >"$tmp/out" 2>"$tmp/err"
-    rc=$?
-    set -e
-    if [[ "$rc" -ne 1 ]]; then
-      fail "[$label] $args should exit 1 (got $rc)"
-    fi
-    if [[ -s "$tmp/out" ]]; then
-      fail "[$label] $args should write empty stdout"
-    fi
-    if [[ ! -s "$tmp/err" ]]; then
-      fail "[$label] $args should write diagnostic to stderr"
-    fi
+    tap_expect_fail "[$label] $args" -- "${cmd[@]}" "${words[@]}"
   done
 }
 
-run_suite_with_runner "default"
-if [[ -x /bin/bash ]]; then
-  run_suite_with_runner "/bin/bash" /bin/bash
-fi
+tap_run_dual_bash run_suite_with_runner
 
 printf '%s\n' "test-hello-cli: ok"

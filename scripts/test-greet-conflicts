@@ -2,134 +2,45 @@
 # Lock oldwinter-greet formula/cask caveats and forbid broken cross-type conflicts_with stanzas.
 set -euo pipefail
 
-resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target hops=0
-  while [[ -L "$source" ]]; do
-    hops=$((hops + 1))
-    if ((hops > 40)); then
-      printf 'test-greet-conflicts: symlink loop\n' >&2
-      return 1
-    fi
-    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
-    target="$(readlink -- "$source")"
-    if [[ "$target" == /* ]]; then
-      source="$target"
-    else
-      source="$directory/$target"
-    fi
-  done
-  printf '%s\n' "$source"
+_s="${BASH_SOURCE[0]}"; _h=0
+while [[ -L "$_s" ]]; do
+  ((++_h > 40)) && { printf '%s: symlink loop\n' "${0##*/}" >&2; exit 1; }
+  _d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+  _t="$(readlink -- "$_s")"
+  if [[ "$_t" == /* ]]; then _s="$_t"; else _s="$_d/$_t"; fi
+done
+_d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+# shellcheck source=lib/test-helpers.sh
+source "$_d/lib/test-helpers.sh"
+unset _s _h _d _t
+
+tap_test_init "test-greet-conflicts"
+tap_make_tmpdir
+
+checker="$root/scripts/lib/check-caveats.rb"
+
+check_formula() {
+  ruby "$checker" --mode formula --file "$1" \
+    --forbid-conflict cask \
+    --require "same binary" \
+    --require "brew uninstall oldwinter/tap/oldwinter-greet" \
+    --require "brew install --cask oldwinter/tap/oldwinter-greet"
 }
 
-root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
-
-fail() {
-  printf 'test-greet-conflicts: %s\n' "$1" >&2
-  exit 1
+check_cask() {
+  ruby "$checker" --mode cask --file "$1" \
+    --forbid-conflict formula \
+    --require "default CLI path" \
+    --require "brew install oldwinter/tap/oldwinter-greet" \
+    --require "same binary" \
+    --forbid "brew install --cask oldwinter/tap/oldwinter-greet"
 }
 
-check_ruby_policy() {
-  local mode="$1" file="$2"
-  ruby -r ripper - "$mode" "$file" <<'RB'
-mode, path = ARGV
-source = File.read(path, encoding: "UTF-8")
-sexp = Ripper.sexp(source)
-exit 1 if sexp.nil?
-
-def extract_string(node)
-  return nil unless node.is_a?(Array)
-  case node[0]
-  when :string_literal
-    extract_string(node[1])
-  when :string_content
-    parts = node[1..].map { |c| c.is_a?(Array) && c[0] == :@tstring_content ? c[1] : "" }
-    parts.join
-  when :@tstring_content
-    node[1]
-  end
-end
-
-def has_conflict_key?(node, forbidden_key)
-  return false unless node.is_a?(Array)
-  if node[0] == :command && node[1].is_a?(Array) && node[1][1] == "conflicts_with"
-    found = false
-    scan = lambda do |n|
-      return unless n.is_a?(Array)
-      if n[0] == :assoc_new && n[1].is_a?(Array)
-        k = n[1][0] == :@label ? n[1][1].chomp(":") : nil
-        found = true if k == forbidden_key
-      end
-      n.each { |c| scan.call(c) if c.is_a?(Array) }
-    end
-    scan.call(node[2])
-    return true if found
-  end
-  node.any? { |c| c.is_a?(Array) && has_conflict_key?(c, forbidden_key) }
-end
-
-def find_formula_caveats(node, out = [])
-  return out unless node.is_a?(Array)
-  if node[0] == :def && node[1].is_a?(Array) && node[1][1] == "caveats"
-    collect_strings = lambda do |n|
-      return unless n.is_a?(Array)
-      if n[0] == :string_literal
-        s = extract_string(n)
-        out << s if s
-      else
-        n.each { |c| collect_strings.call(c) if c.is_a?(Array) }
-      end
-    end
-    collect_strings.call(node[3])
-  end
-  node.each { |c| find_formula_caveats(c, out) if c.is_a?(Array) }
-  out
-end
-
-def find_cask_caveats(node, out = [])
-  return out unless node.is_a?(Array)
-  if node[0] == :command && node[1].is_a?(Array) && node[1][1] == "caveats"
-    args = node[2]
-    if args.is_a?(Array) && args[0] == :args_add_block && args[1].is_a?(Array)
-      args[1].each do |a|
-        s = extract_string(a)
-        out << s if s
-      end
-    end
-  end
-  node.each { |c| find_cask_caveats(c, out) if c.is_a?(Array) }
-  out
-end
-
-if mode == "formula"
-  exit 1 if has_conflict_key?(sexp, "cask")
-  text = find_formula_caveats(sexp).join("\n")
-  ok = text.include?("same binary") &&
-       text.include?("brew uninstall oldwinter/tap/oldwinter-greet") &&
-       text.include?("brew install --cask oldwinter/tap/oldwinter-greet")
-  exit(ok ? 0 : 1)
-elsif mode == "cask"
-  exit 1 if has_conflict_key?(sexp, "formula")
-  text = find_cask_caveats(sexp).join("\n")
-  ok = text.include?("default CLI path") &&
-       text.include?("brew install oldwinter/tap/oldwinter-greet") &&
-       text.include?("same binary") &&
-       !text.include?("brew install --cask oldwinter/tap/oldwinter-greet")
-  exit(ok ? 0 : 1)
-else
-  exit 2
-end
-RB
-}
-
-check_ruby_policy formula "$root/Formula/oldwinter-greet.rb" \
+check_formula "$root/Formula/oldwinter-greet.rb" \
   || fail "live formula must guide users via caveats and avoid no-op conflicts_with cask:"
 
-check_ruby_policy cask "$root/Casks/oldwinter-greet.rb" \
+check_cask "$root/Casks/oldwinter-greet.rb" \
   || fail "live cask must guide users via caveats and avoid invalid conflicts_with formula:"
-
-tmp="$(mktemp -d)"
-tmp="$(CDPATH='' cd -P -- "$tmp" >/dev/null && pwd)"
-trap 'rm -rf -- "$tmp"' EXIT
 
 # Formula negative fixtures
 cat >"$tmp/formula-missing.rb" <<'EOF'
@@ -140,7 +51,7 @@ class OldwinterGreet < Formula
   end
 end
 EOF
-check_ruby_policy formula "$tmp/formula-missing.rb" && fail "formula without caveats should fail"
+check_formula "$tmp/formula-missing.rb" && fail "formula without caveats should fail"
 
 cat >"$tmp/formula-inline-comment.rb" <<'EOF'
 class OldwinterGreet < Formula
@@ -149,7 +60,7 @@ class OldwinterGreet < Formula
   end
 end
 EOF
-check_ruby_policy formula "$tmp/formula-inline-comment.rb" && fail "formula inline-comment spoofing should fail"
+check_formula "$tmp/formula-inline-comment.rb" && fail "formula inline-comment spoofing should fail"
 
 cat >"$tmp/formula-outside-caveats.rb" <<'EOF'
 class OldwinterGreet < Formula
@@ -159,7 +70,7 @@ class OldwinterGreet < Formula
   end
 end
 EOF
-check_ruby_policy formula "$tmp/formula-outside-caveats.rb" && fail "formula text outside caveats should fail"
+check_formula "$tmp/formula-outside-caveats.rb" && fail "formula text outside caveats should fail"
 
 cat >"$tmp/formula-broken-conflict.rb" <<'EOF'
 class OldwinterGreet < Formula
@@ -173,7 +84,21 @@ class OldwinterGreet < Formula
   end
 end
 EOF
-check_ruby_policy formula "$tmp/formula-broken-conflict.rb" && fail "formula with broken conflicts_with cask: should fail"
+check_formula "$tmp/formula-broken-conflict.rb" && fail "formula with broken conflicts_with cask: should fail"
+
+cat >"$tmp/formula-paren-conflict.rb" <<'EOF'
+class OldwinterGreet < Formula
+  conflicts_with(:cask => "oldwinter-greet")
+  def caveats
+    <<~EOS
+      same binary
+      brew uninstall oldwinter/tap/oldwinter-greet
+      brew install --cask oldwinter/tap/oldwinter-greet
+    EOS
+  end
+end
+EOF
+check_formula "$tmp/formula-paren-conflict.rb" && fail "formula with parenthesized hash-rocket conflicts_with should fail"
 
 # Cask negative fixtures
 cat >"$tmp/cask-missing.rb" <<'EOF'
@@ -182,7 +107,7 @@ cask "oldwinter-greet" do
   binary "scripts/oldwinter-greet"
 end
 EOF
-check_ruby_policy cask "$tmp/cask-missing.rb" && fail "cask without caveats should fail"
+check_cask "$tmp/cask-missing.rb" && fail "cask without caveats should fail"
 
 cat >"$tmp/cask-block-comment.rb" <<'EOF'
 cask "oldwinter-greet" do
@@ -196,7 +121,7 @@ cask "oldwinter-greet" do
   binary "scripts/oldwinter-greet"
 end
 EOF
-check_ruby_policy cask "$tmp/cask-block-comment.rb" && fail "cask =begin..=end commented caveats should fail"
+check_cask "$tmp/cask-block-comment.rb" && fail "cask =begin..=end commented caveats should fail"
 
 cat >"$tmp/cask-broken-conflict.rb" <<'EOF'
 cask "oldwinter-greet" do
@@ -208,6 +133,30 @@ cask "oldwinter-greet" do
   EOS
 end
 EOF
-check_ruby_policy cask "$tmp/cask-broken-conflict.rb" && fail "cask with invalid conflicts_with formula: should fail"
+check_cask "$tmp/cask-broken-conflict.rb" && fail "cask with invalid conflicts_with formula: should fail"
+
+cat >"$tmp/cask-hashrocket-conflict.rb" <<'EOF'
+cask "oldwinter-greet" do
+  conflicts_with(:formula => "oldwinter-greet")
+  caveats <<~EOS
+    The formula is the default CLI path:
+      brew install oldwinter/tap/oldwinter-greet
+    same binary
+  EOS
+end
+EOF
+check_cask "$tmp/cask-hashrocket-conflict.rb" && fail "cask with parenthesized hash-rocket conflicts_with should fail"
+
+cat >"$tmp/cask-recommends-cask.rb" <<'EOF'
+cask "oldwinter-greet" do
+  caveats <<~EOS
+    The formula is the default CLI path:
+      brew install oldwinter/tap/oldwinter-greet
+      brew install --cask oldwinter/tap/oldwinter-greet
+    same binary
+  EOS
+end
+EOF
+check_cask "$tmp/cask-recommends-cask.rb" && fail "cask caveats recommending cask install should fail"
 
 printf '%s\n' "test-greet-conflicts: ok"

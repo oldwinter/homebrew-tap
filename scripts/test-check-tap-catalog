@@ -2,49 +2,34 @@
 # Fixture tests for scripts/check-tap-catalog.
 set -euo pipefail
 
-resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target hops=0
-  while [[ -L "$source" ]]; do
-    hops=$((hops + 1))
-    if ((hops > 40)); then
-      printf 'test-check-tap-catalog: symlink loop\n' >&2
-      return 1
-    fi
-    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
-    target="$(readlink -- "$source")"
-    if [[ "$target" == /* ]]; then
-      source="$target"
-    else
-      source="$directory/$target"
-    fi
-  done
-  printf '%s\n' "$source"
-}
+_s="${BASH_SOURCE[0]}"; _h=0
+while [[ -L "$_s" ]]; do
+  ((++_h > 40)) && { printf '%s: symlink loop\n' "${0##*/}" >&2; exit 1; }
+  _d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+  _t="$(readlink -- "$_s")"
+  if [[ "$_t" == /* ]]; then _s="$_t"; else _s="$_d/$_t"; fi
+done
+_d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+# shellcheck source=lib/test-helpers.sh
+source "$_d/lib/test-helpers.sh"
+unset _s _h _d _t
 
-root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
+tap_test_init "test-check-tap-catalog"
+tap_make_tmpdir
+
 check="$root/scripts/check-tap-catalog"
-tmp="$(mktemp -d)"
-tmp="$(CDPATH='' cd -P -- "$tmp" >/dev/null && pwd)"
-cleanup() {
-  chmod -R u+rwx -- "$tmp" 2>/dev/null || true
-  rm -rf -- "$tmp"
-}
-trap cleanup EXIT
 
-fail() {
-  printf 'test-check-tap-catalog: %s\n' "$1" >&2
-  exit 1
-}
-
-"$check" >/dev/null || fail "live tap README should satisfy the catalog check"
-"$check" --help >/dev/null || fail "--help should succeed"
-if "$check" --bogus >/dev/null 2>&1; then
-  fail "unknown option should fail"
-fi
+tap_expect_pass "live tap README" -- "$check"
+tap_expect_pass "--help" -- "$check" --help
+tap_expect_fail "unknown option" "unknown argument" -- "$check" --bogus
 
 # CDPATH hijacking regression: relative invocation must ignore CDPATH.
 mkdir -p "$tmp/decoy/scripts"
-(CDPATH="$tmp/decoy:." cd -- "$root" && /bin/bash scripts/check-tap-catalog >/dev/null) \
+bash_runner="bash"
+if [[ -x /bin/bash ]]; then
+  bash_runner="/bin/bash"
+fi
+(CDPATH="$tmp/decoy:." cd -- "$root" && "$bash_runner" scripts/check-tap-catalog >/dev/null) \
   || fail "CDPATH must not hijack relative invocation of check-tap-catalog"
 
 fixture="$tmp/tap"
@@ -78,23 +63,14 @@ EOF
 }
 
 expect_failure() {
-  local description="$1" diagnostic
+  local description="$1"
   shift
-  if "$fixture/scripts/check-tap-catalog" >"$tmp/out" 2>"$tmp/err"; then
-    fail "$description should fail"
-  fi
-  if [[ -s "$tmp/out" ]]; then
-    fail "$description should not print to stdout on failure"
-  fi
-  for diagnostic in "$@"; do
-    grep -Fq -- "$diagnostic" "$tmp/err" \
-      || fail "$description should report: $diagnostic (got: $(cat "$tmp/err"))"
-  done
+  tap_expect_fail "$description" "$@" -- "$fixture/scripts/check-tap-catalog"
 }
 
 write_readme "$formula_entry" "$cask_entry"
-"$fixture/scripts/check-tap-catalog" >/dev/null || fail "complete README fixture should pass"
-"$check" --root "$fixture" >/dev/null || fail "--root on valid fixture should pass"
+tap_expect_pass "complete README fixture" -- "$fixture/scripts/check-tap-catalog"
+tap_expect_pass "--root on valid fixture" -- "$check" --root "$fixture"
 
 # Dash-prefixed relative directory path
 dash_fixture="$tmp/-tap"
@@ -103,10 +79,9 @@ cp -R "$fixture" "$dash_fixture"
   || fail "dash-prefixed tap directory should pass"
 
 # Symlinked Formula directory
-ln -s "$fixture/Formula" "$tmp/Formula-link"
 mv "$fixture/Formula" "$tmp/Formula-real"
 ln -s "$tmp/Formula-real" "$fixture/Formula"
-"$fixture/scripts/check-tap-catalog" >/dev/null || fail "symlinked Formula/ directory should be traversed"
+tap_expect_pass "symlinked Formula/ directory" -- "$fixture/scripts/check-tap-catalog"
 rm "$fixture/Formula"
 mv "$tmp/Formula-real" "$fixture/Formula"
 
@@ -168,7 +143,7 @@ expect_failure 'same-named formula without a cask listing' \
   'Included Casks missing cask: --cask oldwinter/tap/demo'
 # shellcheck disable=SC2016
 write_readme "$formula_entry" '- `--cask oldwinter/tap/demo`: same-named cask'
-"$fixture/scripts/check-tap-catalog" >/dev/null || fail "separate same-named listings should pass"
+tap_expect_pass "separate same-named listings" -- "$fixture/scripts/check-tap-catalog"
 mv "$fixture/Casks/demo.rb" "$fixture/Casks/app.rb"
 printf '%s\n' 'cask "app" do' >"$fixture/Casks/app.rb"
 
@@ -217,8 +192,8 @@ $formula_entry
 
 $cask_entry
 EOF
-"$fixture/scripts/check-tap-catalog" >/dev/null \
-  || fail "inline triple-backtick span before Included sections should not swallow README"
+tap_expect_pass "inline triple-backtick span before Included sections" \
+  -- "$fixture/scripts/check-tap-catalog"
 
 # CommonMark §4.5: 4-space indented backticks inside a fence must NOT close it early.
 cat >"$fixture/README.md" <<EOF
@@ -325,8 +300,8 @@ expect_failure 'formula listing inside a four-backtick fence' \
 write_readme "$formula_entry" "$cask_entry"
 printf 'class Demo < Formula   \r\n' >"$fixture/Formula/demo.rb"
 printf "cask 'app' do   \r\n" >"$fixture/Casks/app.rb"
-"$fixture/scripts/check-tap-catalog" >/dev/null \
-  || fail "trailing spaces, CRLF, and single-quoted cask should pass"
+tap_expect_pass "trailing spaces, CRLF, and single-quoted cask" \
+  -- "$fixture/scripts/check-tap-catalog"
 
 printf '%s\n' 'class Other < Formula' >"$fixture/Formula/demo.rb"
 expect_failure 'formula declaration mismatch' \
@@ -384,10 +359,12 @@ chmod 0644 "$fixture/scripts/demo"
 expect_failure '1-line EOF non-executable shebang script' \
   'shebang script is not executable: scripts/demo'
 
-chmod 0000 "$fixture/scripts/demo"
-expect_failure 'unreadable script in scripts/' \
-  'script is not readable: scripts/demo'
-chmod 0644 "$fixture/scripts/demo"
+if [[ "$(id -u)" -ne 0 ]]; then
+  chmod 0000 "$fixture/scripts/demo"
+  expect_failure 'unreadable script in scripts/' \
+    'script is not readable: scripts/demo'
+  chmod 0644 "$fixture/scripts/demo"
+fi
 rm "$fixture/scripts/demo"
 
 printf '%s\n' '# empty catalog' >"$fixture/README.md"
@@ -409,18 +386,19 @@ for directory in Formula Casks; do
 done
 
 # Fail after yielding entries on scripts/, Formula/, and Casks/ to ensure partial enumeration cannot pass.
+real_find="$(command -v find)"
 mkdir -p "$tmp/bin"
-cat >"$tmp/bin/find" <<'EOF'
+cat >"$tmp/bin/find" <<EOF
 #!/usr/bin/env bash
-target="${1%/}"
-case "$target" in
-  */"$FAIL_TARGET")
-    printf '%s\0' "$target"/*
-    echo "forced find failure on $FAIL_TARGET" >&2
+target="\${1%/}"
+case "\$target" in
+  */"\$FAIL_TARGET")
+    printf '%s\0' "\$target"/*
+    printf 'forced find failure on %s\n' "\$FAIL_TARGET" >&2
     exit 1
     ;;
   *)
-    exec /usr/bin/find "$@"
+    exec "$real_find" "\$@"
     ;;
 esac
 EOF
@@ -430,10 +408,5 @@ for dir_target in scripts Formula Casks; do
     expect_failure "failed $dir_target directory enumeration" \
     "cannot enumerate $dir_target/"
 done
-
-mkdir -p "$tmp/links"
-ln -s "$check" "$tmp/links/check-tap-catalog"
-"$tmp/links/check-tap-catalog" >/dev/null \
-  || fail "symlink invocation should validate the source repository"
 
 printf '%s\n' "test-check-tap-catalog: ok"

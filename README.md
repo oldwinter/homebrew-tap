@@ -39,3 +39,8 @@ brew install --HEAD oldwinter/tap/oldwinter-hello
 
 Catalog coverage is checked by `scripts/check-tap-catalog`, and offline supply-chain / DSL / workflow guardrails are checked by `scripts/check-tap-security`.
 Run the complete repository contract with `scripts/test-all`.
+
+## Documentation
+
+- [Architecture & Archaeology Map](docs/architecture/ARCHAEOLOGY.md)
+- [Architecture Decision Records (ADRs)](docs/adr/README.md)

@@ -20,22 +20,24 @@ resolve_script_path() {
   printf '%s\n' "$source"
 }
 
-root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
+script_path="$(resolve_script_path)"
+root="$(CDPATH='' cd -P -- "$(dirname -- "$script_path")/.." >/dev/null && pwd)"
 
 shopt -s nullglob
 
 bash_scripts=()
-ruby_scripts=()
-for script in "$root"/scripts/*; do
+for script in "$root"/scripts/* "$root"/scripts/lib/*.sh "$root"/scripts/lib/*.rb; do
   [[ -f "$script" ]] || continue
   first_line=""
   IFS= read -r first_line <"$script" || true
-  if [[ "$first_line" == '#!'*ruby* ]]; then
-    ruby_scripts+=("$script")
+  if [[ "$first_line" == '#!'*ruby* || "$script" == *.rb ]]; then
     ruby -c "$script" >/dev/null
   else
     bash_scripts+=("$script")
     bash -n "$script"
+    if [[ -x /bin/bash ]]; then
+      /bin/bash -n "$script"
+    fi
   fi
 done
 
@@ -44,7 +46,7 @@ for ruby_file in "$root"/Formula/*.rb "$root"/Casks/*.rb; do
 done
 
 if command -v shellcheck >/dev/null 2>&1 && [[ "${#bash_scripts[@]}" -gt 0 ]]; then
-  shellcheck -S warning "${bash_scripts[@]}"
+  shellcheck -x -P SCRIPTDIR -S warning "${bash_scripts[@]}"
 fi
 
 "$root/scripts/check-tap-catalog"

@@ -2,42 +2,31 @@
 # Contract and JSON round-trip tests for scripts/oldwinter-greet (including Bash 3.2 parity when available).
 set -euo pipefail
 
-resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target hops=0
-  while [[ -L "$source" ]]; do
-    hops=$((hops + 1))
-    if ((hops > 40)); then
-      printf 'test-greet-json: symlink loop\n' >&2
-      return 1
-    fi
-    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
-    target="$(readlink -- "$source")"
-    if [[ "$target" == /* ]]; then
-      source="$target"
-    else
-      source="$directory/$target"
-    fi
-  done
-  printf '%s\n' "$source"
-}
+_s="${BASH_SOURCE[0]}"; _h=0
+while [[ -L "$_s" ]]; do
+  ((++_h > 40)) && { printf '%s: symlink loop\n' "${0##*/}" >&2; exit 1; }
+  _d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+  _t="$(readlink -- "$_s")"
+  if [[ "$_t" == /* ]]; then _s="$_t"; else _s="$_d/$_t"; fi
+done
+_d="$(CDPATH='' cd -P -- "$(dirname -- "$_s")" >/dev/null && pwd)"
+# shellcheck source=lib/test-helpers.sh
+source "$_d/lib/test-helpers.sh"
+unset _s _h _d _t
 
-root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
+tap_test_init "test-greet-json"
+
 greet="$root/scripts/oldwinter-greet"
-
-fail() {
-  printf 'test-greet-json: %s\n' "$1" >&2
-  exit 1
-}
 
 command -v python3 >/dev/null 2>&1 || fail "python3 is required to parse JSON"
 
 run_suite_with_runner() {
   local runner_label="$1"
   shift
-  # "$@" is either empty (direct invocation) or a bash binary path (e.g. /bin/bash).
+  local runner="${1:-}"
   local -a cmd=("$greet")
-  if [[ $# -gt 0 ]]; then
-    cmd=("$1" "$greet")
+  if [[ -n "$runner" ]]; then
+    cmd=("$runner" "$greet")
   fi
 
   [[ "$("${cmd[@]}")" == "Hi, friend!" ]] || fail "[$runner_label] default greeting changed"
@@ -46,6 +35,7 @@ run_suite_with_runner() {
   [[ "$("${cmd[@]}" Ada Lovelace)" == "Hi, Ada Lovelace!" ]] || fail "[$runner_label] multi-word greeting changed"
   [[ "$("${cmd[@]}" --)" == "Hi, friend!" ]] || fail "[$runner_label] plain -- changed"
   [[ "$("${cmd[@]}" -- -Ada)" == "Hi, -Ada!" ]] || fail "[$runner_label] plain -- -Ada changed"
+  [[ "$("${cmd[@]}" -- --version)" == "Hi, --version!" ]] || fail "[$runner_label] plain -- --version changed"
   [[ "$("${cmd[@]}" --version)" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "[$runner_label] --version should print semver"
   [[ "$("${cmd[@]}" -v)" == "$("${cmd[@]}" --version)" ]] || fail "[$runner_label] -v must match --version"
 
@@ -55,13 +45,18 @@ run_suite_with_runner() {
     || fail "[$runner_label] --help output missing expected usage"
   [[ "$("${cmd[@]}" -h)" == "$help_out" ]] || fail "[$runner_label] -h must match --help"
 
-  # BASHOPTS=xpg_echo must not interpret escapes or truncate at \c.
+  # xpg_echo (-O xpg_echo on Bash 3.2/5.x, BASHOPTS=xpg_echo on default) must not corrupt output.
   local xpg_out
-  xpg_out="$(env BASHOPTS=xpg_echo "${cmd[@]}" 'C:\temp\cEND')"
+  xpg_out="$(tap_run_xpg_echo "$runner" "$greet" 'C:\temp\cEND')"
   [[ "$xpg_out" == 'Hi, C:\temp\cEND!' ]] \
     || fail "[$runner_label] xpg_echo corrupted plain output: [$xpg_out]"
 
-  GREET="$greet" RUNNER="${1:-}" RUNNER_LABEL="$runner_label" python3 - <<'PY'
+  local xpg_json
+  xpg_json="$(tap_run_xpg_echo "$runner" "$greet" --json 'C:\temp\cEND')"
+  [[ "$xpg_json" == *'Hi, C:\\temp\\cEND!'* ]] \
+    || fail "[$runner_label] xpg_echo corrupted json output: [$xpg_json]"
+
+  GREET="$greet" RUNNER="$runner" RUNNER_LABEL="$runner_label" python3 - <<'PY'
 import json
 import os
 import subprocess
@@ -81,6 +76,7 @@ cases = [
     ([""], "Hi, friend!"),
     (["--"], "Hi, friend!"),
     (["--", "-Ada"], "Hi, -Ada!"),
+    (["--", "--version"], "Hi, --version!"),
     (["Ada \"Lovelace\""], 'Hi, Ada "Lovelace"!'),
     (["O'Connor"], "Hi, O'Connor!"),
     ([r"C:\temp"], r"Hi, C:\temp!"),
@@ -137,9 +133,6 @@ for args in bad_invocations:
 PY
 }
 
-run_suite_with_runner "default"
-if [[ -x /bin/bash ]]; then
-  run_suite_with_runner "/bin/bash" /bin/bash
-fi
+tap_run_dual_bash run_suite_with_runner
 
 printf '%s\n' "test-greet-json: ok"

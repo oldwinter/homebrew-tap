@@ -13,8 +13,8 @@ cask "nekong" do
     strategy :github_releases
   end
 
-  depends_on :macos
   depends_on arch: :arm64
+  depends_on :macos
 
   app "Nekong.app"
 
