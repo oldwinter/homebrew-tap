@@ -3,11 +3,8 @@ class OldwinterGreet < Formula
   homepage "https://github.com/oldwinter/homebrew-tap"
   url "https://github.com/oldwinter/homebrew-tap/archive/refs/tags/v0.2.0.tar.gz"
   sha256 "8be22cb466b5a803d879751729f5383109ffbb35e841c01027d6831cb243e1b4"
-  head "https://github.com/oldwinter/homebrew-tap.git", branch: "main"
   license "MIT"
-
-  conflicts_with cask: "oldwinter-greet",
-                 because: "both install the oldwinter-greet binary"
+  head "https://github.com/oldwinter/homebrew-tap.git", branch: "main"
 
   def install
     bin.install "scripts/oldwinter-greet"
@@ -16,7 +13,8 @@ class OldwinterGreet < Formula
   def caveats
     <<~EOS
       This formula and the oldwinter-greet cask both install the same binary.
-      To install the cask instead:
+      Uninstall this formula before switching to the cask:
+        brew uninstall oldwinter/tap/oldwinter-greet
         brew install --cask oldwinter/tap/oldwinter-greet
     EOS
   end

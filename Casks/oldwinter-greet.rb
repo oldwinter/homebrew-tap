@@ -7,7 +7,11 @@ cask "oldwinter-greet" do
   desc "Simple greeting CLI for oldwinter"
   homepage "https://github.com/oldwinter/homebrew-tap"
 
-  conflicts_with formula: "oldwinter-greet"
+  livecheck do
+    url :url
+    regex(/^v?(\d+(?:\.\d+)+)$/i)
+    strategy :git
+  end
 
   binary "homebrew-tap-#{version}/scripts/oldwinter-greet"
 

@@ -22,7 +22,7 @@ json_escape() {
     ch="${s:i:1}"
     case "${ch}" in
       '"') escaped+='\"' ;;
-      '\') escaped+='\\' ;;
+      \\) escaped+="\\\\" ;;
       $'\b') escaped+='\b' ;;
       $'\f') escaped+='\f' ;;
       $'\n') escaped+='\n' ;;
@@ -45,10 +45,18 @@ as_json=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version|-v)
-      echo "${VERSION}"
+      if [[ "${as_json}" == "true" || $# -ne 1 ]]; then
+        printf '%s\n' "--version does not accept additional options or arguments" >&2
+        exit 1
+      fi
+      printf '%s\n' "${VERSION}"
       exit 0
       ;;
     --help|-h)
+      if [[ "${as_json}" == "true" || $# -ne 1 ]]; then
+        printf '%s\n' "--help does not accept additional options or arguments" >&2
+        exit 1
+      fi
       print_help
       exit 0
       ;;
@@ -62,7 +70,7 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -*)
-      echo "unknown option: $1" >&2
+      printf 'unknown option: %s\n' "$1" >&2
       exit 1
       ;;
     *)
@@ -71,11 +79,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-name="${*:-friend}"
+name="$*"
+if [[ -z "${name}" ]]; then
+  name="friend"
+fi
 message="Hi, ${name}!"
 
 if [[ "${as_json}" == "true" ]]; then
-  printf '{"tool":"oldwinter-greet","version":"%s","message":"%s"}\n' "${VERSION}" "$(json_escape "${message}")"
+  printf '{"tool":"oldwinter-greet","version":"%s","message":"%s"}\n' "$(json_escape "${VERSION}")" "$(json_escape "${message}")"
 else
-  echo "${message}"
+  printf '%s\n' "${message}"
 fi

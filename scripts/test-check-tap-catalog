@@ -3,25 +3,49 @@
 set -euo pipefail
 
 resolve_script_path() {
-  local source="${BASH_SOURCE[0]}" directory target
+  local source="${BASH_SOURCE[0]}" directory target hops=0
   while [[ -L "$source" ]]; do
-    directory="$(cd -P "$(dirname "$source")" && pwd)"
-    target="$(readlink "$source")"
-    [[ "$target" == /* ]] && source="$target" || source="$directory/$target"
+    hops=$((hops + 1))
+    if ((hops > 40)); then
+      printf 'test-check-tap-catalog: symlink loop\n' >&2
+      return 1
+    fi
+    directory="$(CDPATH='' cd -P -- "$(dirname -- "$source")" >/dev/null && pwd)"
+    target="$(readlink -- "$source")"
+    if [[ "$target" == /* ]]; then
+      source="$target"
+    else
+      source="$directory/$target"
+    fi
   done
   printf '%s\n' "$source"
 }
-root="$(cd -P "$(dirname "$(resolve_script_path)")/.." && pwd)"
+
+root="$(CDPATH='' cd -P -- "$(dirname -- "$(resolve_script_path)")/.." >/dev/null && pwd)"
 check="$root/scripts/check-tap-catalog"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+tmp="$(CDPATH='' cd -P -- "$tmp" >/dev/null && pwd)"
+cleanup() {
+  chmod -R u+rwx -- "$tmp" 2>/dev/null || true
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
 
 fail() {
-  echo "test-check-tap-catalog: $1" >&2
+  printf 'test-check-tap-catalog: %s\n' "$1" >&2
   exit 1
 }
 
 "$check" >/dev/null || fail "live tap README should satisfy the catalog check"
+"$check" --help >/dev/null || fail "--help should succeed"
+if "$check" --bogus >/dev/null 2>&1; then
+  fail "unknown option should fail"
+fi
+
+# CDPATH hijacking regression: relative invocation must ignore CDPATH.
+mkdir -p "$tmp/decoy/scripts"
+(CDPATH="$tmp/decoy:." cd -- "$root" && /bin/bash scripts/check-tap-catalog >/dev/null) \
+  || fail "CDPATH must not hijack relative invocation of check-tap-catalog"
 
 fixture="$tmp/tap"
 mkdir -p "$fixture/Formula" "$fixture/Casks" "$fixture/scripts"
@@ -30,7 +54,9 @@ chmod +x "$fixture/scripts/check-tap-catalog"
 printf '%s\n' 'class Demo < Formula' >"$fixture/Formula/demo.rb"
 printf '%s\n' 'cask "app" do' >"$fixture/Casks/app.rb"
 
+# shellcheck disable=SC2016
 formula_entry='- `oldwinter/tap/demo`: demo CLI'
+# shellcheck disable=SC2016
 cask_entry='- `--cask oldwinter/tap/app`: demo app'
 
 write_readme() {
@@ -57,14 +83,32 @@ expect_failure() {
   if "$fixture/scripts/check-tap-catalog" >"$tmp/out" 2>"$tmp/err"; then
     fail "$description should fail"
   fi
+  if [[ -s "$tmp/out" ]]; then
+    fail "$description should not print to stdout on failure"
+  fi
   for diagnostic in "$@"; do
     grep -Fq -- "$diagnostic" "$tmp/err" \
-      || fail "$description should report: $diagnostic"
+      || fail "$description should report: $diagnostic (got: $(cat "$tmp/err"))"
   done
 }
 
 write_readme "$formula_entry" "$cask_entry"
 "$fixture/scripts/check-tap-catalog" >/dev/null || fail "complete README fixture should pass"
+"$check" --root "$fixture" >/dev/null || fail "--root on valid fixture should pass"
+
+# Dash-prefixed relative directory path
+dash_fixture="$tmp/-tap"
+cp -R "$fixture" "$dash_fixture"
+(CDPATH='' cd -- "$tmp" && bash -- -tap/scripts/check-tap-catalog >/dev/null) \
+  || fail "dash-prefixed tap directory should pass"
+
+# Symlinked Formula directory
+ln -s "$fixture/Formula" "$tmp/Formula-link"
+mv "$fixture/Formula" "$tmp/Formula-real"
+ln -s "$tmp/Formula-real" "$fixture/Formula"
+"$fixture/scripts/check-tap-catalog" >/dev/null || fail "symlinked Formula/ directory should be traversed"
+rm "$fixture/Formula"
+mv "$tmp/Formula-real" "$fixture/Formula"
 
 write_readme "$formula_entry
 $formula_entry" "$cask_entry"
@@ -89,11 +133,25 @@ expect_failure 'listings in the wrong sections' \
   'Included Formulae missing formula: oldwinter/tap/demo' \
   'Included Casks missing cask: --cask oldwinter/tap/app'
 
+# Stray wrong-prefix bullet alongside valid listing must fail closed.
+write_readme "$formula_entry
+$cask_entry" "$cask_entry"
+expect_failure 'stray cask listing inside Included Formulae alongside valid formula' \
+  'Included Formulae invalid formula entry'
+
+# Unclosed backtick must fail closed.
+write_readme '- `oldwinter/tap/demo' "$cask_entry"
+expect_failure 'unclosed backtick listing' \
+  'Included Formulae invalid formula entry' \
+  'Included Formulae missing formula: oldwinter/tap/demo'
+
+# shellcheck disable=SC2016
 write_readme '- `oldwinter/tap/demo-extra`: different formula' "$cask_entry"
 expect_failure 'formula prefix collision' \
   'Included Formulae missing formula: oldwinter/tap/demo' \
   'Included Formulae stale formula: oldwinter/tap/demo-extra'
 
+# shellcheck disable=SC2016
 write_readme "$formula_entry" '- `--cask oldwinter/tap/app-extra`: different cask'
 expect_failure 'cask prefix collision' \
   'Included Casks missing cask: --cask oldwinter/tap/app' \
@@ -101,12 +159,14 @@ expect_failure 'cask prefix collision' \
 
 mv "$fixture/Casks/app.rb" "$fixture/Casks/demo.rb"
 printf '%s\n' 'cask "demo" do' >"$fixture/Casks/demo.rb"
+# shellcheck disable=SC2016
 write_readme '' '- `--cask oldwinter/tap/demo`: same-named cask'
 expect_failure 'same-named cask without a formula listing' \
   'Included Formulae missing formula: oldwinter/tap/demo'
 write_readme "$formula_entry" ''
 expect_failure 'same-named formula without a cask listing' \
   'Included Casks missing cask: --cask oldwinter/tap/demo'
+# shellcheck disable=SC2016
 write_readme "$formula_entry" '- `--cask oldwinter/tap/demo`: same-named cask'
 "$fixture/scripts/check-tap-catalog" >/dev/null || fail "separate same-named listings should pass"
 mv "$fixture/Casks/demo.rb" "$fixture/Casks/app.rb"
@@ -122,7 +182,7 @@ expect_failure 'deleted cask still listed' \
   'Included Casks stale cask: --cask oldwinter/tap/app'
 mv "$tmp/app.rb" "$fixture/Casks/app.rb"
 
-# A later section and fenced examples must not count as Included entries.
+# A later section, H3 subsection, 4-space indented code block, HTML comments, and fenced examples.
 write_readme '' ''
 cat >>"$fixture/README.md" <<EOF
 
@@ -130,14 +190,119 @@ cat >>"$fixture/README.md" <<EOF
 $cask_entry
 \`\`\`
 
+~~~markdown
+$formula_entry
+~~~
+
 ## Examples
 
 $formula_entry
 $cask_entry
 EOF
-expect_failure 'listings outside Included sections or inside code fences' \
+expect_failure 'listings outside Included sections or inside backtick/tilde fences' \
   'Included Formulae missing formula: oldwinter/tap/demo' \
   'Included Casks missing cask: --cask oldwinter/tap/app'
+
+# CommonMark §4.5: inline triple-backtick span must NOT open an unclosed fence.
+cat >"$fixture/README.md" <<EOF
+# Fixture tap
+
+Use \`\`\`inline code\`\`\` safely before catalog sections.
+
+## Included Formulae
+
+$formula_entry
+
+## Included Casks
+
+$cask_entry
+EOF
+"$fixture/scripts/check-tap-catalog" >/dev/null \
+  || fail "inline triple-backtick span before Included sections should not swallow README"
+
+# CommonMark §4.5: 4-space indented backticks inside a fence must NOT close it early.
+cat >"$fixture/README.md" <<EOF
+# Fixture tap
+
+## Included Formulae
+
+\`\`\`markdown
+    \`\`\`
+$formula_entry
+\`\`\`
+
+## Included Casks
+
+$cask_entry
+EOF
+expect_failure '4-space indented backticks inside fence must not close fence' \
+  'Included Formulae missing formula: oldwinter/tap/demo'
+
+# H3 subheading must terminate Included Formulae section.
+cat >"$fixture/README.md" <<EOF
+# Fixture tap
+
+## Included Formulae
+
+### Deprecated
+
+$formula_entry
+
+## Included Casks
+
+$cask_entry
+EOF
+expect_failure 'listing under H3 subheading must not count' \
+  'Included Formulae missing formula: oldwinter/tap/demo'
+
+# 4-space indented code block bullet must not count as a listing.
+cat >"$fixture/README.md" <<EOF
+# Fixture tap
+
+## Included Formulae
+
+    $formula_entry
+
+## Included Casks
+
+$cask_entry
+EOF
+expect_failure '4-space indented bullet must not count' \
+  'Included Formulae missing formula: oldwinter/tap/demo'
+
+# HTML-commented listing must not count.
+cat >"$fixture/README.md" <<EOF
+# Fixture tap
+
+## Included Formulae
+
+<!--
+$formula_entry
+-->
+
+## Included Casks
+
+$cask_entry
+EOF
+expect_failure 'HTML-commented listing must not count' \
+  'Included Formulae missing formula: oldwinter/tap/demo'
+
+# Duplicate section headings must fail.
+cat >"$fixture/README.md" <<EOF
+# Fixture tap
+
+## Included Formulae
+
+$formula_entry
+
+## Included Formulae
+
+## Included Casks
+
+$cask_entry
+EOF
+expect_failure 'duplicate Included Formulae section' \
+  'README duplicate section heading: ## Included Formulae'
 
 cat >"$fixture/README.md" <<EOF
 # Fixture tap
@@ -156,20 +321,73 @@ EOF
 expect_failure 'formula listing inside a four-backtick fence' \
   'Included Formulae missing formula: oldwinter/tap/demo'
 
+# Ruby declaration edge cases: trailing spaces, CRLF, single quotes, 0/2 declarations, =begin..=end.
 write_readme "$formula_entry" "$cask_entry"
+printf 'class Demo < Formula   \r\n' >"$fixture/Formula/demo.rb"
+printf "cask 'app' do   \r\n" >"$fixture/Casks/app.rb"
+"$fixture/scripts/check-tap-catalog" >/dev/null \
+  || fail "trailing spaces, CRLF, and single-quoted cask should pass"
+
 printf '%s\n' 'class Other < Formula' >"$fixture/Formula/demo.rb"
 expect_failure 'formula declaration mismatch' \
   'Formula/demo.rb must declare exactly Demo'
+
+printf '%s\n' '# no class declaration' >"$fixture/Formula/demo.rb"
+expect_failure 'zero formula declarations' \
+  'Formula/demo.rb must declare exactly Demo'
+
+printf '%s\n' 'class Demo < Formula' 'class Demo < Formula' >"$fixture/Formula/demo.rb"
+expect_failure 'duplicate formula declarations in single file' \
+  'Formula/demo.rb must declare exactly Demo'
+
+printf '%s\n' '=begin' 'class Demo < Formula' '=end' >"$fixture/Formula/demo.rb"
+expect_failure 'formula declaration inside =begin..=end comment' \
+  'Formula/demo.rb must declare exactly Demo'
+
 printf '%s\n' 'class Demo < Formula' >"$fixture/Formula/demo.rb"
+
 printf '%s\n' 'cask "other" do' >"$fixture/Casks/app.rb"
 expect_failure 'cask declaration mismatch' \
   'Casks/app.rb must declare exactly app'
+
+printf '%s\n' 'cask "app" do' 'cask "app" do' >"$fixture/Casks/app.rb"
+expect_failure 'duplicate cask declarations in single file' \
+  'Casks/app.rb must declare exactly app'
+
+printf '%s\n' 'cask " " do' 'cask "app" do' >"$fixture/Casks/app.rb"
+expect_failure 'whitespace-only cask declaration alongside valid declaration' \
+  'Casks/app.rb must declare exactly app'
+
 printf '%s\n' 'cask "app" do' >"$fixture/Casks/app.rb"
 
+# Unsupported filenames: trailing hyphen, empty basename, leading digit, invalid cask filename.
+for bad in "foo-" "" "7zip"; do
+  printf '%s\n' 'class Foo < Formula' >"$fixture/Formula/${bad}.rb"
+  expect_failure "unsupported formula filename ${bad}.rb" \
+    "unsupported formula filename: ${bad}.rb"
+  rm "$fixture/Formula/${bad}.rb"
+done
+
+printf '%s\n' 'cask "Bad_App" do' >"$fixture/Casks/Bad_App.rb"
+expect_failure 'unsupported cask filename' \
+  'unsupported cask filename: Bad_App.rb'
+rm "$fixture/Casks/Bad_App.rb"
+
+# Script executability & readability edge cases (including 1-line EOF without trailing newline).
 printf '%s\n' '#!/usr/bin/env bash' 'echo demo' >"$fixture/scripts/demo"
 chmod 0644 "$fixture/scripts/demo"
 expect_failure 'non-executable shebang script' \
   'shebang script is not executable: scripts/demo'
+
+printf '%s' '#!/usr/bin/env bash' >"$fixture/scripts/demo"
+chmod 0644 "$fixture/scripts/demo"
+expect_failure '1-line EOF non-executable shebang script' \
+  'shebang script is not executable: scripts/demo'
+
+chmod 0000 "$fixture/scripts/demo"
+expect_failure 'unreadable script in scripts/' \
+  'script is not readable: scripts/demo'
+chmod 0644 "$fixture/scripts/demo"
 rm "$fixture/scripts/demo"
 
 printf '%s\n' '# empty catalog' >"$fixture/README.md"
@@ -190,21 +408,32 @@ for directory in Formula Casks; do
   mv "$tmp/$directory" "$fixture/$directory"
 done
 
-# Fail after yielding entries to ensure partial enumeration cannot pass.
+# Fail after yielding entries on scripts/, Formula/, and Casks/ to ensure partial enumeration cannot pass.
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/find" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\0' "$1"/*.rb
-echo 'forced find failure' >&2
-exit 1
+target="${1%/}"
+case "$target" in
+  */"$FAIL_TARGET")
+    printf '%s\0' "$target"/*
+    echo "forced find failure on $FAIL_TARGET" >&2
+    exit 1
+    ;;
+  *)
+    exec /usr/bin/find "$@"
+    ;;
+esac
 EOF
 chmod +x "$tmp/bin/find"
-PATH="$tmp/bin:$PATH" expect_failure 'failed directory enumeration' \
-  'cannot enumerate Formula/'
+for dir_target in scripts Formula Casks; do
+  FAIL_TARGET="$dir_target" PATH="$tmp/bin:$PATH" \
+    expect_failure "failed $dir_target directory enumeration" \
+    "cannot enumerate $dir_target/"
+done
 
 mkdir -p "$tmp/links"
 ln -s "$check" "$tmp/links/check-tap-catalog"
 "$tmp/links/check-tap-catalog" >/dev/null \
   || fail "symlink invocation should validate the source repository"
 
-echo "test-check-tap-catalog: ok"
+printf '%s\n' "test-check-tap-catalog: ok"
